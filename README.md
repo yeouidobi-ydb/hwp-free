@@ -1,0 +1,161 @@
+# hwp-free
+
+**한글 문서를 한글 프로그램 없이 Word로 열고, AI가 읽게 한다.**
+
+<https://github.com/yeouidobi-ydb/hwp-free> · License: [BSL 1.1](LICENSE) (개인·교육·연구·내부 업무 무료, 2030-12-09에 Apache-2.0으로 전환)
+
+`hwp-free`는 한컴 HWP 5(`.hwp`)와 HWPX(`.hwpx`) 문서를 편집 가능한 Word 문서(`.docx`)로 바꾸고, 바꾼 결과가 원본과 맞는지 스스로 검증하는 파이썬 도구이자 AI 에이전트 스킬입니다.
+
+## 왜 hwp-free인가
+
+한글 파일을 받으면 늘 같은 문제가 반복됩니다.
+
+| 늘 겪던 불편 | hwp-free가 하는 일 |
+|---|---|
+| 한글 프로그램이 없으면 열 수조차 없다. 맥 사용자나 외부 협업 상대에게 보내면 "파일이 안 열려요"가 돌아온다. | 변환은 순수 파이썬으로 동작하고 한글 프로그램이 필요 없습니다. 결과물은 표준 `.docx`라서 Word가 있는 곳이면 어디서나 열고 고칠 수 있습니다. |
+| 다른 변환기를 거치면 병합 표가 깨지고, 표 안의 표가 사라지고, 각주와 메모가 본문에 뒤섞인다. | 가로·세로 병합 셀과 중첩 표를 논리 좌표 그대로 옮기고, 각주·미주는 Word 각주로, 메모는 Word 메모(comment)로 분리해 보존합니다. |
+| 한컴 전용 특수기호(PUA)는 네모 칸(□)으로 바뀌고, 차트와 수식은 그림으로 굳거나 빠진다. | 사용자 정의 영역(PUA) 기호를 표준 유니코드로 바꾸고, 차트는 Word 차트로, 수식은 Word 수식(OMML)으로 변환해 계속 편집할 수 있게 합니다. 자동 번호와 글머리표도 Word 번호 매기기로 옮깁니다. |
+| AI에게 한글 파일을 주면 표의 숫자를 엉뚱한 행에 붙이거나, 몇 쪽에 있는 내용인지 근거를 대지 못한다. | `ai-pack`이 실제 Word 인쇄본(PDF·페이지 PNG)과 구조화 데이터(JSON·SQLite 색인)를 함께 만들고, `read-page`로 쪽 번호·표 셀·차트 원본 수치를 근거와 함께 조회할 수 있습니다. |
+| 변환이 제대로 됐는지 사람이 한 장씩 넘겨 보며 확인해야 한다. | `--verify`가 원본을 다시 읽어 텍스트·표 좌표·이미지·각주·번호를 대조하고 DOCX 구조와 해시를 검사합니다. 실패하면 결과를 내보내지 않습니다. |
+| 암호가 걸렸거나 배포용으로 보호된 문서, 옛 HWPML 파일을 넣으면 깨진 결과물이 조용히 만들어진다. | 암호화·배포용 보호 HWP/HWPX와 HWPML 2.x 단일 XML 파일은 변환 전에 감지해 명확한 메시지와 함께 중단합니다. 압축 해제 크기, XML 깊이, 처리 시간에도 상한을 둡니다. |
+
+*English: hwp-free converts Hancom HWP 5 / HWPX documents into editable Word DOCX without the Hangul word processor, preserving merged and nested tables, footnotes, comments, Hancom private-use symbols, charts, equations and numbering. It verifies every conversion against the source, and its `ai-pack` / `read-page` workflow gives AI agents page-grounded access to the Word-rendered output (PDF, page images, structured JSON and a SQLite index).*
+
+## 주요 기능
+
+- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성과 검증에 입력으로 쓸 수 있습니다.
+- **보존하는 요소**: 병합·중첩 표, 각주·미주, 메모, 머리말·꼬리말, 이미지, OLE 미리보기, 차트, 수식(OMML), 자동 번호·글머리표, 하이퍼링크, 다단
+- **검증**(`--verify`): DOCX 구조, 원본 대비 텍스트·표 좌표·이미지·각주, 해시, (선택) Open XML SDK 스키마 검사
+- **AI pack**: Word 인쇄 출력 기준 PDF, 페이지 PNG, 구조화 JSON, 조회용 SQLite 색인
+- **사전 차단**: 암호화·배포용 보호 문서와 HWPML 2.x는 변환 전에 거부
+
+## 요구 사항
+
+- Python 3.12 권장
+- 변환(`convert`, `batch`)은 순수 파이썬이며 Word가 필요 없습니다. 코드상 pywin32는 Word 렌더링 모듈(`aiview/proto_aiview.py`)에서만 import 됩니다. 단, 변환 모듈이 PyMuPDF를 import 하므로 의존성은 모두 설치해야 합니다.
+- Windows + Microsoft Word 데스크톱: `ai-pack`, `--pdf`, `--engine word`
+- Windows PowerShell 5.1: 선택적 Open XML SDK 스키마 검사
+- `--engine lo`는 WSL의 LibreOffice를 호출합니다. 기본값 `auto`는 Windows에서 Word를 사용합니다.
+
+## 설치
+
+```powershell
+pip install -r requirements.txt
+```
+
+`requirements.txt`는 검증에 사용한 버전을 최소 버전(`>=`)으로 적어 둔 것입니다. pywin32는 `sys_platform == "win32"`에서만 설치됩니다.
+
+### 선택: Open XML SDK 스키마 검사
+
+1. NuGet 패키지 `DocumentFormat.OpenXml` 2.9.1(<https://www.nuget.org/packages/DocumentFormat.OpenXml/2.9.1>)을 내려받습니다. `.nupkg`는 zip 파일입니다.
+2. `lib/net46/DocumentFormat.OpenXml.dll`을 `scripts/hwp_docx_ai/sdk/`에 복사합니다. Windows PowerShell 5.1은 .NET Framework 4.x에서 실행되므로 `net46` 빌드를 씁니다.
+3. DLL이 없으면 검증 결과에 검사가 건너뜀(skipped)으로 표시됩니다. `sdk/LICENSE.txt`는 이 SDK의 라이선스 사본입니다.
+
+### 선택: 로컬 런타임 폴더
+
+`scripts/hwp_docx_ai/runtime/cp312-win-amd64/`가 존재하면 자동으로 `sys.path`에 추가됩니다. 예를 들어 다음처럼 만들 수 있습니다. 이 폴더는 `.gitignore`에 들어 있어 커밋되지 않습니다.
+
+```powershell
+pip install --target scripts/hwp_docx_ai/runtime/cp312-win-amd64 -r requirements.txt
+```
+
+## 사용법
+
+```powershell
+$cli = '.\scripts\hwp2docx.py'
+
+# 단일 변환 (첫 인자가 하위 명령이 아니면 convert로 간주)
+python $cli convert '.\sample.hwp' -o '.\out\sample.docx' --verify --json
+python $cli '.\report.hwpx' -d '.\out' --verify --json
+
+# 폴더 일괄 변환 (.hwp, .hwpx)
+python $cli batch '.\inputs' --recursive -d '.\out' --verify --json
+
+# Word 인쇄본 PDF까지
+python $cli '.\sample.hwp' -d '.\out' --pdf '.\out\sample.pdf' --engine word --verify --json
+
+# AI pack 생성 (Word 필요)
+python $cli ai-pack '.\sample.hwp' -o '.\pack' --engine word --dpi 150 --verify --json
+
+# 페이지, 표, 차트 읽기
+python $cli read-page '.\pack' --pages 1-3 --json
+python $cli read-page '.\pack' --pages 2 --tables-only --json
+python $cli read-page '.\pack' --charts-only --json
+python $cli read-page '.\pack' --block <블록ID> --start 0 --count 12 --json
+
+# 검증
+python $cli verify '.\pack' --source '.\sample.hwp' --json
+```
+
+주요 플래그 (`--help`로 전체 확인)
+
+| 명령 | 플래그 |
+|---|---|
+| convert, batch | `-o/--output`, `-d/--outdir`, `--overwrite`, `--ai-pack [경로]`, `--pdf [경로]`, `--verify`, `--strict`, `--engine {auto,word,lo}`, `--dpi`, `--json`, (batch) `--recursive` |
+| ai-pack | `-o/--output` 또는 위치 인자, `--engine`, `--dpi`, `--overwrite`, `--verify`, `--json` |
+| read-page | `--page`, `--pages N-M`, `--tables-only`, `--charts-only`, `--block`, `--start`, `--count`, `--series`, `--json` |
+| verify | `--source`, `--json` |
+
+기본 출력명이 이미 있으면 `_v2`, `_v3`처럼 번호가 붙고, `-o`로 지정한 파일을 교체하려면 `--overwrite`가 필요합니다. 검증에 실패하면 종료 코드가 1이고 결과는 게시되지 않습니다.
+
+### AI pack 산출물
+
+| 파일 | 내용 |
+|---|---|
+| `manifest.json` | 렌더러, 물리 페이지 수, DPI, 산출물 해시, 페이지 동기화 근거 |
+| `document.pdf` | 실제 Word 인쇄 출력 (PNG의 기준) |
+| `pages/page_NNN.png`, `overview_grid.png` | 페이지 이미지와 훑어보기 격자 |
+| `document.md` | 훑어보기용 텍스트 |
+| `document.json` | 문단, 자동 번호, 표 셀, 그림, 차트, 각주 스토리, PDF 텍스트 좌표 |
+| `read_index.sqlite` | 페이지·블록 조회 색인 |
+| `conversion_report.json` | HWP/HWPX 변환 이슈와 원본 해시 |
+| `source.docx` | DOCX 입력으로 만든 팩의 원본 바이트 |
+
+읽기 규약은 [references/AI_VIEW_SCHEMA.md](references/AI_VIEW_SCHEMA.md), HWP 5 검증 범위는 [references/HWP5_SPEC_SUMMARY.md](references/HWP5_SPEC_SUMMARY.md)를 참고하세요.
+
+## 테스트
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+
+테스트는 합성 데이터로 구성되어 있어 외부 파일이 필요 없습니다.
+
+## 스킬로 설치
+
+스킬 이름은 `hwp-to-docx`입니다. Claude Code에서는 저장소를 이 이름의 스킬 폴더로 clone 하면 `SKILL.md`가 스킬 정의로 인식됩니다.
+
+```powershell
+git clone https://github.com/yeouidobi-ydb/hwp-free "$env:USERPROFILE\.claude\skills\hwp-to-docx"
+pip install -r "$env:USERPROFILE\.claude\skills\hwp-to-docx\requirements.txt"
+```
+ 다른 에이전트는 해당 에이전트의 스킬 폴더에 두고 `scripts/hwp2docx.py` 경로를 지정하면 됩니다.
+
+## 한계
+
+- 암호·배포 보호·DRM이 걸린 HWP는 처리 범위 밖입니다.
+- 한컴 전용 글꼴이 없으면 Word에서 글꼴 대체로 줄바꿈과 페이지 번호가 달라집니다. 분량이 많은 문서에서는 몇 퍼센트 차이가 날 수 있으니 인용할 때 렌더러와 물리 페이지를 함께 적으세요.
+- 스캔 그림 속 숫자는 구조화 텍스트에 없으므로 이미지를 확대해 읽어야 합니다.
+- 스키마 적합성, 원본 값 일치, Word에서의 페이지 배치는 서로 다른 검사입니다.
+
+## License
+
+`hwp-free`는 [Business Source License 1.1](LICENSE)(BSL 1.1)로 배포합니다. 오픈소스 라이선스가 아니며, 아래 조건이 적용됩니다.
+
+| 항목 | 내용 |
+|---|---|
+| Licensor | yeouidobi-ydb |
+| 무료 사용 | 개인, 교육, 연구, 회사·기관 내부 업무(운영 환경 포함) |
+| 제한 | 이 소프트웨어나 실질적으로 유사한 파생물을 제3자에게 유료 호스팅 서비스, 상용 SaaS, 유료 API로 제공하려면 별도 상용 라이선스 필요 |
+| Change Date | 2030-12-09 |
+| Change License | Apache License, Version 2.0 (Change Date부터 해당 버전에 적용) |
+
+상용 라이선스 문의는 [Issues](https://github.com/yeouidobi-ydb/hwp-free/issues)로 남겨 주세요.
+
+*English: hwp-free is licensed under the Business Source License 1.1. Personal, educational, research and internal business/organizational use (including production) is free. Offering hwp-free, or a substantially similar derivative, to third parties as a paid hosted service, commercial SaaS or paid API requires a separate commercial license. On 2030-12-09 the license converts to Apache License 2.0.*
+
+### Third-party notices
+
+- `scripts/hwp_docx_ai/sdk/LICENSE.txt`: Microsoft Open XML SDK(MIT). SDK DLL 자체는 저장소에 포함되지 않습니다.
+- `scripts/hwp_docx_ai/pua_map.py`: Unicode 데이터 파일 저작권·허가 고지를 파일 안에 그대로 유지합니다.

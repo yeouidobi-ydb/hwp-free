@@ -1,0 +1,11 @@
+# Minimum versions (tested at these versions on CPython 3.12, Windows x64).
+olefile>=0.47
+python-docx>=1.2.0
+lxml>=6.1.1
+Pillow>=12.2.0
+numpy>=2.4.4
+PyMuPDF>=1.28.2
+fonttools>=4.62.1
+typing_extensions>=4.16.0
+# Only needed for the Word rendering engine (ai-pack --engine word, --pdf)
+pywin32>=311; sys_platform == "win32"

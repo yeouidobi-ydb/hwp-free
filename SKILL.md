@@ -1,0 +1,50 @@
+---
+name: hwp-to-docx
+description: Convert Korean Hancom HWP 5 and HWPX to editable DOCX or PDF. Read and analyze 한글 제안서, 표, 병합 셀, 각주, 그림, 차트 and native Word DOCX in their Word print layout. Use ai-pack and read-page when a user needs page images, exact source values, or page-specific evidence.
+---
+
+# 한글 문서 변환과 페이지 판독
+
+편집본은 `convert`, 인쇄용 PDF는 `--pdf`, 사람이 보는 페이지를 근거로 분석할 때는 `ai-pack`을 사용한다. 모든 예시는 PowerShell 기준이다. 아래 경로는 Claude Code 설치 위치(`~/.claude/skills/hwp-to-docx/`) 기준이며, 다른 에이전트에서는 그 에이전트의 스킬 폴더에 있는 `scripts/hwp2docx.py`를 `$cli`로 지정한다.
+
+```powershell
+$cli = Join-Path $env:USERPROFILE '.claude/skills/hwp-to-docx/scripts/hwp2docx.py'
+python $cli convert '.\sample.hwp' -o '.\out\sample.docx' --verify --json
+python $cli '.\sample.hwpx' -d '.\out' --verify --json
+python $cli batch '.\inputs' --recursive -d '.\out' --verify --json
+python $cli '.\sample.hwp' -d '.\out' --pdf '.\out\sample.pdf' --engine word --verify --json
+```
+
+읽기 전용 원본 폴더를 입력으로 사용할 때는 쓰기 가능한 별도 경로를 `-o` 또는 `-d`로 항상 지정한다. PowerShell 5.1에서 JSON을 파이프로 읽기 전에는 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`을 실행한다.
+
+기본 출력명이 이미 있으면 버전 번호가 붙는다. `-o`로 지정한 파일을 교체하려면 `--overwrite`를 명시한다. 변환 JSON의 `issues`와 `font_substitutions`를 읽고, 종료 코드와 `verification.ok`를 함께 확인한다. `verification.ok`는 OOXML, 문서 구조, 해시, 페이지·색인 동기화 검사의 결과다. 중요한 표와 그림의 인쇄 배치는 페이지 PNG에서 확인한다.
+
+## Word 인쇄본을 근거로 읽기
+
+```powershell
+python $cli ai-pack '.\sample.hwp' -o '.\pack' --engine word --dpi 150 --verify --json
+python $cli read-page '.\pack' --pages 1-3 --json
+python $cli read-page '.\pack' --pages 2 --tables-only --json
+python $cli read-page '.\pack' --charts-only --json
+python $cli verify '.\pack' --source '.\sample.hwp' --json
+```
+
+입력 자리에 `.hwpx` 또는 `.docx`도 쓸 수 있다. 먼저 **manifest.json**에서 렌더러, 물리 페이지 수, DPI, 진단을 확인하고 **overview_grid.png**에서 대상 페이지를 고른다. **pages/page_NNN.png**에서 작은 글자의 소속 행·열, 단위, 각주 기호와 도형 배치를 확인한다. 같은 쪽의 `read-page`로 글자와 수치를 읽고 블록 ID로 논리 셀 또는 차트 원계열을 조회한다.
+
+```powershell
+$page = python $cli read-page '.\pack' --pages 2 --tables-only --json | ConvertFrom-Json
+$id = $page.objects[0].id
+python $cli read-page '.\pack' --block $id --start 0 --count 12 --json
+$charts = python $cli read-page '.\pack' --charts-only --json | ConvertFrom-Json
+if ($charts.objects.Count) { python $cli read-page '.\pack' --block $charts.objects[0].id --series 0 --start 0 --count 10 --json }
+```
+
+**document.pdf**는 실제 Word 인쇄 출력이며 PNG의 기준이다. **document.md**는 훑어보기용 텍스트다. **document.json**에는 문단·자동 번호·표 셀·그림·차트·각주 스토리와 PDF 텍스트 좌표가 들어 있다. **read_index.sqlite**는 같은 모델의 페이지·블록 조회용 색인이다. **manifest.json**은 산출물 해시와 페이지 동기화 근거를, **conversion_report.json**은 HWP/HWPX 변환 이슈와 원본 해시를 기록한다. 원래 DOCX로 만든 팩은 `source.docx`에 원본 바이트를 보관한다. 표 스팬, 차트 캐시, 추적이 어려운 블록의 처리 방법은 [AI View schema](references/AI_VIEW_SCHEMA.md)를 참고한다.
+
+## 실행 환경과 재현 범위
+
+설치: 스킬 폴더에서 `pip install -r requirements.txt` (CPython 3.12 권장). 변환 자체는 순수 파이썬(olefile, python-docx, lxml, Pillow, numpy, PyMuPDF)이며 Word가 필요 없다. Word 인쇄 출력(`--engine word`, `--pdf`, `ai-pack`)에는 Windows, 설치된 Microsoft Word 데스크톱, pywin32가 필요하다. `scripts/hwp_docx_ai/runtime/cp312-win-amd64/`가 있으면 자동으로 우선 사용한다.
+
+Open XML SDK 스키마 검사는 선택 항목이다. NuGet `DocumentFormat.OpenXml` 2.9.1의 `lib/net46/DocumentFormat.OpenXml.dll`을 `scripts/hwp_docx_ai/sdk/`에 두면 Windows PowerShell로 실행되고, 없으면 `verification`에서 skipped로 보고된다. DLL은 저장소에 포함되지 않는다. Word 렌더러는 별도 COM 하위 프로세스에서 소유권을 확인한다.
+
+한컴 전용 글꼴의 설치 여부에 따라 글꼴, 줄바꿈, 인쇄 페이지 번호가 달라진다. 분량이 많은 문서일수록 쪽수 차이가 커질 수 있다. 같은 문서라도 변환본이 갱신되면 새 Word 팩의 manifest.json에서 물리 쪽수를 다시 확인한다. 인용할 때 렌더러와 물리 쪽 번호를 함께 명시한다. 스캔 그림 속 숫자는 그림을 확대해 판독한다. 암호·배포 보호·DRM HWP는 처리 범위 밖이다. [HWP 5 근거와 제한](references/HWP5_SPEC_SUMMARY.md)
