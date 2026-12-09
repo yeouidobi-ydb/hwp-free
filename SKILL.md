@@ -61,7 +61,7 @@ python $cli verify-hwpx '.\out.hwpx' --json
 - **AI 편집 규칙(중요)**: 기존 run의 텍스트를 제자리(in place)에서 수정한다. 문단·셀·행을 지우고 다시 만들거나 서식 run을 합치지 않는다. `w:bookmarkStart`/`w:bookmarkEnd`를 삭제·이동·복제하지 않는다. 앵커가 사라지면 `ANCHORS_LOST`로 거부된다.
 - `roundtrip`이 적용하는 변경은 텍스트 채우기, 체크박스(☐/☑), 표 행 추가·안전한 행 삭제, 문단 추가다. 적용할 수 없는 구조 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 원인을 `issues`에 보고한다. 적용 가능한 변경만 반영하려면 `--allow-partial`을 명시한다. 추적 변경(tracked changes)이 남아 있으면 먼저 수락하거나 거부한다. 템플릿은 HWPX여야 한다(HWP 5 양식은 한글에서 HWPX로 저장).
 - 결과가 이미 있으면 `OUTPUT_EXISTS`이며 `--overwrite`로 교체한다. 출력은 새 패키지 검증을 통과한 뒤에만 게시된다.
-- `docx-to-hwpx`(Mode A)는 서식을 원본 양식 없이 새로 구성한다. 장평·자간은 기본값으로 정규화되고 이중선 굵기는 단순화될 수 있다. 기존 양식 보존이 중요하면 Mode B(`roundtrip`)를 쓴다.
+- `docx-to-hwpx`(Mode A)는 서식을 원본 양식 없이 새로 구성한다. 장평·자간, 한글·원문자 번호(`가나다`, `①②③`), Wingdings·Symbol 글머리표는 HWPX 속성으로 옮긴다. 무늬 음영(`pct*`)은 단색으로 근사하고, 텍스트상자 같은 Word 전용 객체는 텍스트만 남기거나 생략하며 `warnings`에 기록한다. 이중선 굵기는 단순화될 수 있다. 기존 양식 보존이 중요하면 Mode B(`roundtrip`)를 쓴다.
 - `verify-hwpx`는 mimetype, container, manifest, XML, 글꼴·테두리·스타일 참조, 표 격자, BinData, CRC, 암호화 표지를 검사한다. 필드 `ok`와 종료 코드를 함께 확인하고, `--source-docx`로 원본 DOCX와 텍스트를 대조할 수 있다.
 
 ## 실행 환경과 재현 범위

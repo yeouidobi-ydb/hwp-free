@@ -4,6 +4,7 @@ The destination is only exposed after a fresh strict package verification.
 """
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -158,7 +159,7 @@ class _Writer:
         self.pool = StylePool(document)
         self.package = HWPXPackage()
         self.image_ids = {}
-        self.warnings = list(document.get('diagnostics', []))
+        self.warnings = document.setdefault('diagnostics', [])
         self.paragraph_id = 0
         self.picture_id = 0
         self.table_depth = 0
@@ -170,6 +171,10 @@ class _Writer:
         ctrl = run.find(qn('hp', 'ctrl'))
         source = section.get('sectPr')
         if source is not None:
+            section_type = source.find(_w('type'))
+            if _attr(section_type, 'val') == 'continuous':
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'continuous_section',
+                                      'detail': 'The section is emitted as a separate HWPX section; pagination may differ.'})
             size = source.find(_w('pgSz'))
             page = sec.find(qn('hp', 'pagePr'))
             if size is not None:
@@ -228,7 +233,8 @@ class _Writer:
                         # A shared first/default story is representable only if
                         # every regular page parity shows that same story.
                         if part != mapping.get('default') or (section.get('even_and_odd_headers') and part != mapping.get('even')):
-                            raise ValueError('Distinct nonempty first-page %s story is not supported' % name)
+                            self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'distinct_first_page_' + name,
+                                                  'part': part, 'detail': 'Regular page story is used on the first page.'})
                     else:
                         visibility.set('hideFirst' + name.capitalize(), '1')
         return sec, ctrl
@@ -261,17 +267,47 @@ class _Writer:
         part = item.get('part')
         if part not in self.doc.get('media', {}):
             raise ValueError('Image resource is missing: %s' % part)
-        data = self.doc['media'][part]
-        if data.startswith(b'\x89PNG\r\n\x1a\n'):
-            ext, mime = 'png', 'image/png'
-        elif data.startswith(b'\xff\xd8\xff'):
-            ext, mime = 'jpg', 'image/jpeg'
-        else:
-            raise ValueError('Unsupported image format: %s' % part)
         if part not in self.image_ids:
+            data = self.doc['media'][part]
+            if data.startswith(b'\x89PNG\r\n\x1a\n'):
+                ext, mime = 'png', 'image/png'
+            elif data.startswith(b'\xff\xd8\xff'):
+                ext, mime = 'jpg', 'image/jpeg'
+            else:
+                from PIL import Image
+                # Pillow's WMF plugin recognizes both WMF and EMF. Rasterization
+                # is platform dependent, so an unavailable decoder is a skip for
+                # vector images, not a failure of the whole document.
+                vector = (Path(part).suffix.lower() in ('.emf', '.wmf') or
+                          data.startswith(b'\xd7\xcd\xc6\x9a') or
+                          data.startswith((b'\x01\x00\x09\x00', b'\x02\x00\x09\x00')) or
+                          (len(data) >= 44 and data[40:44] == b' EMF'))
+                try:
+                    with Image.open(io.BytesIO(data), formats=['GIF', 'BMP', 'TIFF', 'WEBP', 'WMF']) as image:
+                        image.load()
+                        frames = getattr(image, 'n_frames', 1)
+                        if frames > 1:
+                            self.warnings.append({'kind': 'degraded_image_animation', 'part': part,
+                                                  'frames': frames, 'used_frame': 0})
+                        # Palette transparency and other Pillow modes need an
+                        # explicit conversion before PNG serialization.
+                        with image.convert('RGBA') as rgba:
+                            out = io.BytesIO()
+                            rgba.save(out, format='PNG')
+                            data = out.getvalue()
+                    ext, mime = 'png', 'image/png'
+                except (OSError, ValueError, SyntaxError) as exc:
+                    if not vector:
+                        raise ValueError('Unsupported or unreadable image format: %s' % part) from exc
+                    self.image_ids[part] = None
+                    self.warnings.append({'kind': 'unsupported_image_format_skipped',
+                                          'part': part, 'reason': str(exc)})
+                    return
             imgid = 'image%d' % (len(self.image_ids) + 1)
             self.package.register_bindata(imgid, imgid + '.' + ext, mime, data)
             self.image_ids[part] = imgid
+        if self.image_ids[part] is None:
+            return
         width = _round_div(item.get('width', 0), 127)
         height = _round_div(item.get('height', 0), 127)
         if width <= 0 or height <= 0:
@@ -336,6 +372,14 @@ class _Writer:
                 _child(ctrl, 'hp', 'autoNum', numType='PAGE')
             elif kind == 'image':
                 text = None
+                if item.get('anchored'):
+                    try:
+                        _anchor_layout(item.get('anchor_element'), self.table_depth > 0)
+                    except (ValueError, TypeError) as exc:
+                        self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'floating_image_layout',
+                                              'part': item.get('part'), 'detail': str(exc),
+                                              'fallback': 'inline'})
+                        item = dict(item, anchored=False)
                 self._image(run, item)
             elif kind in ('footnote', 'endnote'):
                 text = None
@@ -443,7 +487,9 @@ def docx_to_hwpx(input_path, output_path, *, overwrite=False):
         verification = {}
         def strict_verify(path):
             nonlocal verification
-            verification = verify_hwpx(path, source_docx=source, allow_legacy_fixtures=False)
+            skipped = [w['part'] for w in writer.warnings if w.get('kind') == 'unsupported_image_format_skipped']
+            verification = verify_hwpx(path, source_docx=source, allow_legacy_fixtures=False,
+                                       skipped_image_parts=skipped)
             return verification
         publish_hwpx(data, target, verify=strict_verify, overwrite=overwrite)
         result.update(ok=True, published=True, verification=verification)

@@ -60,7 +60,9 @@ python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx'
 python $cli docx-to-hwpx '.\input.docx' -o '.\out.hwpx' --verify
 ```
 
-**Mode A 범용 변환에서는 장평/자간이 기본값으로 정규화되며 이중선 굵기가 단순화될 수 있으므로, 기존 양식 보존이 중요할 때는 Mode B 라운드트립 사용 권장.**
+Mode A는 장평·자간, 한글·원문자 번호(`가나다`, `①②③`), Wingdings·Symbol 글머리표를 HWPX 속성으로 옮깁니다. 무늬 음영(`pct*`)은 단색으로 근사하고, 텍스트상자 같은 Word 전용 객체는 텍스트만 남기거나 생략하며 그 내역을 `warnings`에 기록합니다.
+
+**Mode A 범용 변환에서는 이중선 굵기가 단순화될 수 있으므로, 기존 양식 보존이 중요할 때는 Mode B 라운드트립 사용 권장.**
 
 ### `verify-hwpx` 무결성 게이트
 

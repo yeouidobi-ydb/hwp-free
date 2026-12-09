@@ -6,13 +6,25 @@ import xml.etree.ElementTree as ET
 if __package__:
     from .hwpx_package import _header, _xml, qn
     from .font_metrics import resolve_face, win_span
+    from .pua_map import symbol_font_glyphs
 else:
     from hwpx_package import _header, _xml, qn
     from font_metrics import resolve_face, win_span
+    from pua_map import symbol_font_glyphs
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 SLOTS = ("hangul", "latin", "hanja", "japanese", "other", "symbol", "user")
 LANGS = tuple(s.upper() for s in SLOTS)
+NUMBER_FORMATS = {
+    "decimal": "DIGIT", "upperLetter": "LATIN_CAPITAL", "lowerLetter": "LATIN_SMALL",
+    "upperRoman": "ROMAN_CAPITAL", "lowerRoman": "ROMAN_SMALL",
+    "decimalEnclosedCircle": "CIRCLED_DIGIT", "ganada": "HANGUL_SYLLABLE",
+    "koreanCounting": "HANGUL_SYLLABLE", "koreanLegal": "HANGUL_SYLLABLE",
+    "koreanDigital": "HANGUL_SYLLABLE", "chosung": "HANGUL_PHONETIC",
+    "ideographTraditional": "HANJA_DIGIT", "chineseCounting": "HANJA_DIGIT",
+    "ideographDigital": "HANJA_DIGIT", "circledLowerLetter": "CIRCLED_LATIN_SMALL",
+    "circledUpperLetter": "CIRCLED_LATIN_CAPITAL", "none": "DIGIT",
+}
 
 def w(name): return "{%s}%s" % (W, name)
 def child(el, name): return el.find(w(name)) if el is not None else None
@@ -41,6 +53,7 @@ def paragraph_run(block):
 class StylePool:
     def __init__(self, document):
         self.document = document
+        self.diagnostics = document.setdefault("diagnostics", [])
         self.root = ET.fromstring(_header(1))
         self.refs = self.root.find(qn("hh", "refList"))
         self.fonts = {s: {"Arial": "0"} for s in SLOTS}
@@ -52,6 +65,9 @@ class StylePool:
         for blocks in document.get("stories", {}).values(): self._scan(blocks)
         for kind in ("footnotes", "endnotes"):
             for blocks in document.get(kind, {}).values(): self._scan(blocks)
+
+    def _diagnostic(self, detail):
+        if detail not in self.diagnostics: self.diagnostics.append(detail)
 
     def _scan(self, blocks):
         for block in blocks:
@@ -95,6 +111,15 @@ class StylePool:
             for slot in SLOTS: refs.set(slot, self._font(slot, east if slot in ("hangul", "hanja", "japanese") else latin))
             size = integer(val(child(rPr, "sz")), 20)
             node.set("height", str(max(1, size * 50)))
+            width = child(rPr, "w")
+            if width is not None:
+                ratio = integer(val(width), 100)
+                for slot in SLOTS: node.find(qn("hh", "ratio")).set(slot, str(ratio))
+            spacing = child(rPr, "spacing")
+            if spacing is not None:
+                # One OOXML half-point is ten twips; HWPX spacing is a percentage of height.
+                percent = round(integer(val(spacing)) * 10 / max(1, size))
+                for slot in SLOTS: node.find(qn("hh", "spacing")).set(slot, str(percent))
             node.set("textColor", rgb(val(child(rPr, "color"))))
             for flag, dst in (("b", "bold"), ("i", "italic")):
                 existing = node.find(qn("hh", dst))
@@ -132,24 +157,26 @@ class StylePool:
         fmt = prop("numFmt", "decimal")
         label = prop("lvlText", "%1.")
         isbullet = fmt == "bullet"
-        formats = {"decimal":"DIGIT", "upperLetter":"LATIN_CAPITAL", "lowerLetter":"LATIN_SMALL", "upperRoman":"ROMAN_CAPITAL", "lowerRoman":"ROMAN_SMALL"}
         for lv, definition_item in levels.items():
             def get(n, default=None):
                 if isinstance(definition_item, ET.Element): return val(child(definition_item,n), default=default)
                 v = definition_item.get(n, default) if isinstance(definition_item,dict) else default
                 return val(v, default=default) if isinstance(v,ET.Element) else v
             level_fmt = get("numFmt", "decimal")
-            if level_fmt not in formats and level_fmt != "bullet":
-                raise ValueError("unsupported numbering format %s at numId %s level %s" % (level_fmt, num_id, lv))
+            if level_fmt not in NUMBER_FORMATS and level_fmt != "bullet":
+                self._diagnostic({"kind": "fallback_numbering_format", "numId": str(num_id),
+                                  "level": str(lv), "format": str(level_fmt), "fallback": "DIGIT"})
+            if (level_fmt == "bullet") != isbullet:
+                self._diagnostic({"kind": "mixed_numbering_levels", "numId": str(num_id),
+                                  "message": "Bullet and numbered levels use separate HWPX definitions; cross-level references may differ."})
             if get("lvlRestart") is not None or get("lvlPicBulletId") is not None:
                 raise ValueError("unsupported numbering restart or picture bullet at numId %s level %s" % (num_id, lv))
             start = get("start", "1")
             if not re.fullmatch(r"[0-9]+", str(start)) or int(start) < 1:
                 raise ValueError("unsupported numbering start %s at numId %s level %s" % (start, num_id, lv))
-            if (level_fmt == "bullet") != isbullet:
-                raise ValueError("mixed bullet and numbering levels are unsupported for numId %s" % num_id)
-            if isbullet and int(start) != 1:
-                raise ValueError("bullet restart cannot be represented for numId %s" % num_id)
+            if level_fmt == "bullet" and int(start) != 1:
+                self._diagnostic({"kind": "ignored_bullet_start", "numId": str(num_id),
+                                  "level": str(lv), "start": str(start)})
         k = (str(num_id), level if isbullet else None, isbullet)
         if k not in self.number_refs:
             name = "bullets" if isbullet else "numberings"
@@ -160,7 +187,8 @@ class StylePool:
                 self.refs.insert(list(self.refs).index(before), pool)
             ident = str(len(pool) + 1)
             if isbullet:
-                entry = sub(pool, "hh", "bullet", id=ident, **{"char": str(label), "useImage": 0})
+                label = self._bullet_glyph(str(label), definition, num_id, level)
+                entry = sub(pool, "hh", "bullet", id=ident, **{"char": label, "useImage": 0})
                 sub(entry, "hh", "paraHead", level=0, align="LEFT", useInstWidth=0, autoIndent=0, widthAdjust=0, textOffsetType="PERCENT", textOffset=0, numFormat="DIGIT", charPrIDRef=0)
             else:
                 entry = sub(pool, "hh", "numbering", id=ident, start=1)
@@ -170,10 +198,29 @@ class StylePool:
                         if isinstance(d, ET.Element): return val(child(d,n), default=default)
                         v = d.get(n, default) if isinstance(d,dict) else default
                         return val(v, default=default) if isinstance(v,ET.Element) else v
-                    head = sub(entry, "hh", "paraHead", level=int(lv)+1, start=integer(get("start",1),1), align="LEFT", useInstWidth=0, autoIndent=0, widthAdjust=0, textOffsetType="PERCENT", textOffset=0, numFormat=formats[get("numFmt","decimal")], charPrIDRef=0)
-                    head.text = re.sub(r"%(\d+)", r"^\1", str(get("lvlText", "%%%s." % (int(lv)+1))))
+                    level_format = get("numFmt", "decimal")
+                    head = sub(entry, "hh", "paraHead", level=int(lv)+1, start=integer(get("start",1),1), align="LEFT", useInstWidth=0, autoIndent=0, widthAdjust=0, textOffsetType="PERCENT", textOffset=0, numFormat=NUMBER_FORMATS.get(level_format, "DIGIT"), charPrIDRef=0)
+                    head.text = "" if level_format == "none" else re.sub(r"%(\d+)", r"^\1", str(get("lvlText", "%%%s." % (int(lv)+1))))
             pool.set("itemCnt", str(len(pool))); self.number_refs[k] = ident
         return ("BULLET" if isbullet else "NUMBER", self.number_refs[k])
+
+    def _bullet_glyph(self, label, definition, num_id, level):
+        """Replace a symbol-font bullet code with the glyph Word draws for it."""
+        if isinstance(definition, ET.Element):
+            rpr = child(definition, "rPr")
+        elif isinstance(definition, dict):
+            rpr = definition.get("rPr")
+            if not hasattr(rpr, "find"): rpr = None
+        else:
+            rpr = None
+        fonts = child(rpr, "rFonts")
+        font = val(fonts, "ascii") or val(fonts, "hAnsi") or ""
+        glyph, unmapped = symbol_font_glyphs(label, font)
+        if unmapped:
+            self._diagnostic({"kind": "unmapped_symbol_bullet", "numId": str(num_id), "level": str(level),
+                              "font": font, "codes": ["U+%04X" % ord(c) for c in unmapped],
+                              "resolution": "bullet character kept unchanged"})
+        return glyph
 
     def para_id(self, pPr, rPr=None, calibrated=False):
         k = (key(pPr), key(rPr) if calibrated else None)
@@ -206,8 +253,9 @@ class StylePool:
             if num_id and num_id != "0":
                 kind, ref = self._number(num_id, level)
                 heading = node.find(qn("hh","heading")); heading.set("type",kind); heading.set("idRef",ref); heading.set("level",str(level))
-            borders = child(pPr, "pBdr")
-            if borders is not None: node.find(qn("hh","border")).set("borderFillIDRef", self.border_id(borders))
+            borders, shading = child(pPr, "pBdr"), child(pPr, "shd")
+            if borders is not None or shading is not None:
+                node.find(qn("hh","border")).set("borderFillIDRef", self.border_id(borders, shading))
         semantic = _semantic(node)
         if semantic in self.para_semantics:
             ident = self.para_semantics[semantic]
@@ -257,10 +305,26 @@ class StylePool:
             for side, _ in diagonals:
                 node.find(qn("hh", "slash" if side == "tr2bl" else "backSlash")).set("type", "CENTER")
         fill = val(shading,"fill")
-        if shading is not None and val(shading,default="clear") not in ("clear", "nil"):
-            raise ValueError("unsupported patterned shading")
-        if fill and re.fullmatch(r"[0-9a-fA-F]{6}",fill):
-            brush = sub(node,"hc","fillBrush"); sub(brush,"hc","winBrush",faceColor=rgb(fill),hatchColor="#000000",alpha=0)
+        pattern = val(shading, default="clear")
+        if shading is not None and pattern not in ("clear", "nil"):
+            background, foreground = rgb(fill, "#FFFFFF"), rgb(val(shading, "color"))
+            if pattern == "solid": coverage = 100.0
+            elif re.fullmatch(r"pct(?:[0-9]|[1-9][0-9]|100)", pattern):
+                n = int(pattern[3:]); coverage = n + 0.5 if n in (12, 37, 62, 87) else float(n)
+            else:
+                # OOXML stripes are patterns, not single colors. Use a stated area approximation.
+                coverage = 12.5 if pattern.startswith("thin") else 25.0
+                if "Cross" in pattern: coverage = 100 - (100 - coverage) ** 2 / 100
+            if pattern != "solid":
+                self._diagnostic({"kind": "approximated_shading_pattern", "pattern": pattern,
+                                  "foreground": foreground, "background": background, "coverage_percent": coverage})
+            channels = [int(int(background[i:i+2], 16) * (100-coverage) / 100 +
+                            int(foreground[i:i+2], 16) * coverage / 100 + 0.5) for i in (1, 3, 5)]
+            fill_color = "#" + "".join("%02X" % channel for channel in channels)
+        else:
+            fill_color = rgb(fill) if fill and re.fullmatch(r"[0-9a-fA-F]{6}", fill) else None
+        if fill_color:
+            brush = sub(node,"hc","fillBrush"); sub(brush,"hc","winBrush",faceColor=fill_color,hatchColor="#000000",alpha=0)
         semantic = _semantic(node)
         if semantic in self.border_semantics:
             ident = self.border_semantics[semantic]

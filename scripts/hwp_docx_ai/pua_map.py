@@ -232,6 +232,38 @@ def translate_pua(text, font=""):
                    else PUA.get(ord(c), c) for c in text)
 
 
+SYMBOL_FONT_FACES = ("symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings")
+
+
+def symbol_font_glyphs(text, font=""):
+    """Translate text drawn in a Windows symbol font to standard Unicode.
+
+    Word stores such glyphs either as PUA U+F020..U+F0FF or as the legacy
+    byte itself (Wingdings bullet "§" U+00A7 is the byte 0xA7). Both forms are
+    lifted to PUA and looked up: Symbol uses its own table and Wingdings the
+    portable bullet defaults (0xA7 ▪, 0x6C ●, 0x6E ■, 0x76 ❖, 0xFC ✓).
+    Wingdings 2/3 and Webdings have no identified table here, so their codes
+    stay unchanged. Returns (text, unmapped original characters).
+    """
+    face = (font or "").strip().casefold()
+    if face not in SYMBOL_FONT_FACES:
+        return text, []
+    table = SYMBOL_PUA if face == "symbol" else PUA if face == "wingdings" else {}
+    out, unmapped = [], []
+    for char in text:
+        code = ord(char)
+        lifted = code + 0xf000 if 0x20 <= code <= 0xff else code
+        if 0xf020 <= lifted <= 0xf0ff:
+            mapped = table.get(lifted)
+            if mapped is None:
+                unmapped.append(char)
+                mapped = char
+            out.append(mapped)
+        else:
+            out.append(char)
+    return "".join(out), unmapped
+
+
 def pua_spans(text, font=""):
     """Keep translated glyphs separate from unchanged text for run formatting."""
     buffer = []

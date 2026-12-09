@@ -176,7 +176,7 @@ def _resolve(href, names):
     return None
 
 
-def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixtures=True):
+def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixtures=True, skipped_image_parts=()):
     """Return checks, diagnostics and counts from a freshly opened package.
 
     Set allow_legacy_fixtures=False for unconditional authoring checks on every
@@ -458,7 +458,7 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
     if source_docx is not None:
         checks["source_docx_semantics"] = False
         try:
-            comparison = _semantic_compare(path, source_docx)
+            comparison = _semantic_compare(path, source_docx, skipped_image_parts=skipped_image_parts)
             result["semantic_comparison"] = comparison
             if comparison["equal"]:
                 checks["source_docx_semantics"] = True
@@ -470,7 +470,7 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
     return result
 
 
-def _semantic_compare(hwpx_path, docx_path):
+def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
     """Compare ordered stories, paragraph content and table ownership.
 
     DOCX input is projected through its package reader; HWPX is traversed
@@ -478,7 +478,9 @@ def _semantic_compare(hwpx_path, docx_path):
     fields, note content, image bytes, cell addresses/spans and nested blocks.
     Paragraphs split at page/column breaks are matched to the original paragraph.
     """
+    import io
     import json
+    from PIL import Image
     try:
         from .docx_source import read_docx, q as wq, val as wval
     except ImportError:
@@ -510,6 +512,18 @@ def _semantic_compare(hwpx_path, docx_path):
 
     def digest(data):
         return hashlib.sha256(data).hexdigest()
+
+    def pixels(data):
+        # Compare decoded RGBA pixels independently of the writer's encoder.
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            with image.convert('RGBA') as rgba:
+                value = hashlib.sha256(('%dx%d:' % rgba.size).encode('ascii'))
+                value.update(rgba.tobytes())
+                return value.hexdigest()
+
+    skipped_image_parts = set(skipped_image_parts)
+    skipped_verified = set()
 
     def source_p(block):
         ppr = block.get("pPr")
@@ -548,7 +562,22 @@ def _semantic_compare(hwpx_path, docx_path):
                     part = item.get("part")
                     if part not in source["media"]:
                         raise ValueError("Missing DOCX image: " + str(part))
-                    add(pieces[-1][1], "image", digest(source["media"][part]))
+                    data = source["media"][part]
+                    if part in skipped_image_parts:
+                        vector = (Path(part).suffix.lower() in ('.emf', '.wmf') or
+                                  data.startswith(b'\xd7\xcd\xc6\x9a') or
+                                  data.startswith((b'\x01\x00\x09\x00', b'\x02\x00\x09\x00')) or
+                                  (len(data) >= 44 and data[40:44] == b' EMF'))
+                        if not vector:
+                            raise ValueError('Only unsupported vector images may be skipped: ' + str(part))
+                        try:
+                            pixels(data)
+                        except (OSError, ValueError, SyntaxError):
+                            skipped_verified.add(part)
+                            continue
+                        raise ValueError('Skipped vector image is rasterizable: ' + str(part))
+                    direct = data.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff'))
+                    add(pieces[-1][1], "image", {"bytes" if direct else "pixels": digest(data) if direct else pixels(data)})
                 else:
                     raise ValueError("Unsupported DOCX semantic run item: " + str(kind))
         return {"kind": "p", "pieces": pieces}
@@ -607,6 +636,11 @@ def _semantic_compare(hwpx_path, docx_path):
             height = rp.find(wq("w:trHeight")) if rp is not None else None
             heights.append(number(height) * 5 if height is not None else None)
             col = number(rp.find(wq("w:gridBefore"))) if rp is not None else 0
+            if col < 0 or col > len(widths):
+                raise ValueError("Invalid DOCX gridBefore")
+            if col:
+                owners.append({"r": ri, "c": 0, "rs": 1, "cs": col,
+                               "width": sum(widths[:col]) * 5, "blocks": []})
             current = {}
             for cell in row.get("cells", []):
                 cp = cell.get("tcPr")
@@ -636,6 +670,9 @@ def _semantic_compare(hwpx_path, docx_path):
             after = number(rp.find(wq("w:gridAfter"))) if rp is not None else 0
             if col + after != len(widths) or col < 0 or after < 0:
                 raise ValueError("DOCX table row does not cover its grid")
+            if after:
+                owners.append({"r": ri, "c": col, "rs": 1, "cs": after,
+                               "width": sum(widths[col:col + after]) * 5, "blocks": []})
             active = current
         for owner in owners:
             relevant = heights[owner["r"]:owner["r"] + owner["rs"]]
@@ -682,7 +719,9 @@ def _semantic_compare(hwpx_path, docx_path):
         for ident, name in items.items():
             if name and name.startswith("BinData/"):
                 budget.check()
-                media[ident] = digest(z.read(name))
+                data = z.read(name)
+                media[ident] = {"bytes": digest(data), "name": name}
+                del data
 
         def hwp_text(node, tokens):
             add(tokens, "text", node.text or "")
@@ -751,7 +790,7 @@ def _semantic_compare(hwpx_path, docx_path):
                         ident = image.get("binaryItemIDRef") if image is not None else None
                         if ident not in media:
                             raise ValueError("Missing HWPX image reference")
-                        add(tokens, "image", media[ident])
+                        add(tokens, "image", {"bytes": media[ident]["bytes"], "id": ident})
                     elif child.tag == _q(HP, "tbl"):
                         tables.append(hwp_table(child))
                     elif child.tag != _q(HP, "secPr"):
@@ -822,9 +861,17 @@ def _semantic_compare(hwpx_path, docx_path):
             expected.append(row)
 
     differences = []
+    lossy_features = []
     def fail(path, message):
         if len(differences) < 20:
             differences.append(path + ": " + message)
+
+    pixel_cache = {}
+    def hwpx_pixels(ident):
+        if ident not in pixel_cache:
+            with ZipFile(hwpx_path) as package:
+                pixel_cache[ident] = pixels(package.read(media[ident]['name']))
+        return pixel_cache[ident]
 
     def compare_tokens(a, b, path):
         if len(a) != len(b):
@@ -837,6 +884,12 @@ def _semantic_compare(hwpx_path, docx_path):
                 if x[1][0] != y[1][0]:
                     fail(p, "note reference IDs differ")
                 compare_blocks(x[1][1], y[1][1], p + "/note")
+            elif x[0] == 'image':
+                if 'bytes' in x[1]:
+                    if x[1]['bytes'] != y[1]['bytes']:
+                        fail(p, 'image bytes differ')
+                elif x[1]['pixels'] != hwpx_pixels(y[1]['id']):
+                    fail(p, 'decoded image pixels differ')
             elif x[1] != y[1]:
                 fail(p, "content differs")
 
@@ -905,17 +958,36 @@ def _semantic_compare(hwpx_path, docx_path):
                 if all(empty_p(block) for block in first):
                     first = []
                 regular = [] if dst["first_hidden"][kind] else dst[kind]["default"]
-                compare_blocks(first, regular, prefix + "/" + kind + "/first")
-                if src["even_and_odd_headers"] and not dst["first_hidden"][kind]:
-                    compare_blocks(first, dst[kind]["even"], prefix + "/" + kind + "/first-even")
+                # HWPX cannot encode a distinct nonempty first-page story.
+                # Continue checking both regular stories independently and
+                # disclose that first-page content is outside this projection.
+                source_default = src[kind]["default"]
+                source_even = src[kind]["even"]
+                if first and (first != source_default or
+                              (src["even_and_odd_headers"] and first != source_even)):
+                    lossy_features.append(prefix + "/" + kind + "/distinct_first_page_story")
+                else:
+                    compare_blocks(first, regular, prefix + "/" + kind + "/first")
+                    if src["even_and_odd_headers"] and not dst["first_hidden"][kind]:
+                        compare_blocks(first, dst[kind]["even"], prefix + "/" + kind + "/first-even")
 
     def projection_hash(value):
         return digest(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if skipped_image_parts != skipped_verified:
+        fail('images', 'Skipped image list contains unverified or unused parts')
     equal = not differences
-    return {"scope": "section bodies and per-section header/footer stories, notes, PAGE fields, images and table cells",
-            "equal": equal, "text_equal": equal, "table_count_equal": table_counts[0] == table_counts[1],
+    return {"scope": "section bodies and per-section header/footer stories, notes, PAGE fields, images and table cells (subject to lossy_features)",
+            "lossy_features": lossy_features,
+            "source_degradations": [d for d in source.get("diagnostics", [])
+                                    if d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped")],
+            "equal": equal, "text_equal": equal and not lossy_features,
+            "full_text_fidelity": equal and not lossy_features and not any(
+                d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped")
+                for d in source.get("diagnostics", [])),
+            "table_count_equal": table_counts[0] == table_counts[1],
             "docx_table_count": table_counts[0], "hwpx_table_count": table_counts[1],
             "docx_projection_sha256": projection_hash(expected), "hwpx_projection_sha256": projection_hash(actual),
-            "first_difference": differences[0] if differences else None, "differences": differences}
+            "first_difference": differences[0] if differences else None, "differences": differences,
+            "skipped_image_parts": sorted(skipped_verified)}
 
 

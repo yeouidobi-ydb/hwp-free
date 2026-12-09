@@ -57,9 +57,18 @@ def _edge_signature(edge):
     if typ in ("none", "nil"): return None
     return (typ, val(edge,"sz","4"), val(edge,"color","auto"), val(edge,"space","0"))
 
-def _checked_borders(table, widths, origins):
+def _checked_borders(table, widths, origins, diagnostics=None):
     rows = table["rows"]; table_pr = table.get("tblPr")
     table_borders = child(table_pr, "tblBorders"); table_shade = child(table_pr, "shd")
+    approximations = {}
+    def approximate(feature, row, col, **detail):
+        # Limit diagnostic size even for very large tables while retaining a
+        # count and the location of the first discrepancy for each kind.
+        if feature not in approximations:
+            approximations[feature] = {"kind": "degraded_table_appearance", "feature": feature,
+                                       "part": table.get("part"), "row": row, "column": col,
+                                       "count": 0, **detail}
+        approximations[feature]["count"] += 1
     slots = [[None] * len(widths) for _ in rows]
     for entries in origins:
         for owner in entries:
@@ -67,10 +76,11 @@ def _checked_borders(table, widths, origins):
             shade = child(cp,"shd")
             if shade is None: shade = table_shade
             shade_key = val(shade,"fill","auto"), val(shade,default="clear")
-            for fragment in owner["fragments"][1:]:
+            for fragment_index, fragment in enumerate(owner["fragments"][1:], 1):
                 fp = fragment.get("tcPr"); fs = child(fp,"shd"); fb = child(fp,"tcBorders")
                 if fs is not None and (val(fs,"fill","auto"),val(fs,default="clear")) != shade_key:
-                    raise ValueError("merged cell has inconsistent shading")
+                    approximate("merged_cell_shading", owner["row"] + fragment_index, owner["col"],
+                                resolution="first fragment shading retained")
                 if child(fb,"tr2bl") is not None or child(fb,"tl2br") is not None:
                     raise ValueError("diagonal on merged continuation cannot be represented")
                 for side in ("left", "right"):
@@ -81,7 +91,8 @@ def _checked_borders(table, widths, origins):
                             outside = owner["col"] == 0 if side == "left" else owner["col"] + owner["colspan"] == len(widths)
                             initial = child(table_borders, side if outside else "insideV")
                         if _edge_signature(edge) != _edge_signature(initial):
-                            raise ValueError("merged cell has inconsistent %s border" % side)
+                            approximate("merged_cell_border", owner["row"] + fragment_index, owner["col"],
+                                        side=side, resolution="first fragment border retained")
             owner["borders"] = _effective_borders(table_borders, cb, owner, len(rows), len(widths))
             owner["shade"] = shade
             for r in range(owner["row"], owner["row"]+owner["rowspan"]):
@@ -95,9 +106,12 @@ def _checked_borders(table, widths, origins):
                 adjacent = slots[rr][cc]
                 if current is adjacent: continue
                 if _edge_signature(child(current["borders"],a)) != _edge_signature(child(adjacent["borders"],b)):
-                    raise ValueError("conflicting adjacent cell borders at row %s column %s" % (r,c))
+                    approximate("adjacent_cell_borders", r, c, side=a,
+                                resolution="both cell borders retained; rendered edge may vary")
+    if diagnostics is not None:
+        diagnostics.extend(approximations.values())
 
-def _grid(table):
+def _grid(table, diagnostics=None):
     rows = table.get("rows", [])
     grid = list(table.get("grid", []))
     if not rows: raise ValueError("table has no rows")
@@ -136,10 +150,25 @@ def _grid(table):
     if len(rows)*count > 1_000_000: raise ValueError("table grid too large")
     occupancy = [[None]*count for _ in rows]
     origins = [[] for _ in rows]
-    active = {}
+    active = {}; omitted = 0
     for ri,row in enumerate(rows):
         col=integer(val(child(row.get("trPr"),"gridBefore")))
         if col < 0 or col > count: raise ValueError("invalid gridBefore")
+        def filler(start, span):
+            nonlocal omitted
+            if not span: return
+            # HWPX requires every grid slot to be occupied. A declared Word
+            # omission has no source content; represent it by one empty cell.
+            cp = ET.Element(w("tcPr")); borders = ET.SubElement(cp, w("tcBorders"))
+            for side in ("left", "right", "top", "bottom"):
+                ET.SubElement(borders, w(side), {w("val"): "nil"})
+            cell = {"tcPr": cp, "blocks": []}
+            owner = {"row":ri, "col":start, "colspan":span, "rowspan":1,
+                     "cell":cell, "fragments":[cell]}
+            origins[ri].append(owner)
+            for j in range(start, start + span): occupancy[ri][j] = owner
+            omitted += 1
+        filler(0, col)
         current = {}
         for cell in row.get("cells",[]):
             cp = cell.get("tcPr"); span = integer(val(child(cp,"gridSpan")),1)
@@ -160,14 +189,21 @@ def _grid(table):
                 occupancy[ri][j]=owner
             col += span
         after = integer(val(child(row.get("trPr"),"gridAfter")))
-        if after < 0 or col+after != count or any(x is None for x in occupancy[ri]):
+        if after < 0 or col+after != count:
+            raise ValueError("uncovered table grid slots are not supported")
+        filler(col, after)
+        if any(x is None for x in occupancy[ri]):
             raise ValueError("uncovered table grid slots are not supported")
         active=current
+    if omitted and diagnostics is not None:
+        diagnostics.append({"kind":"degraded_table_geometry", "feature":"omitted_grid_slots",
+                            "part":table.get("part"), "count":omitted,
+                            "resolution":"declared omitted slots represented by empty cells"})
     return widths, origins
 
 def write_table(run_element, table, pool, write_blocks):
-    widths, origins = _grid(table)
-    _checked_borders(table, widths, origins)
+    widths, origins = _grid(table, pool.diagnostics)
+    _checked_borders(table, widths, origins, pool.diagnostics)
     rows = table["rows"]; pr=table.get("tblPr")
     heights=[]
     for row in rows:
@@ -184,10 +220,12 @@ def write_table(run_element, table, pool, write_blocks):
     for ri,row in enumerate(rows):
         tr=sub(tbl,"tr")
         hr=child(row.get("trPr"),"tblHeader"); is_header=hr is not None and val(hr,default="1") not in ("0","false","off")
+        row_exception = row.get("tblPrEx")
+        row_margin = _margin(row_exception, "tblCellMar", table_margin)
         for owner in origins[ri]:
-            cell=owner["cell"]; cp=cell.get("tcPr"); margins=_margin(cp,"tcMar",table_margin)
+            cell=owner["cell"]; cp=cell.get("tcPr"); margins=_margin(cp,"tcMar",row_margin)
             bord=pool.border_id(owner["borders"], owner["shade"])
-            tc=sub(tr,"tc",name="",header=int(is_header),hasMargin=int(child(cp,"tcMar") is not None),protect=0,editable=0,dirty=0,borderFillIDRef=bord)
+            tc=sub(tr,"tc",name="",header=int(is_header),hasMargin=int(child(cp,"tcMar") is not None or child(row_exception,"tblCellMar") is not None),protect=0,editable=0,dirty=0,borderFillIDRef=bord)
             va=val(child(cp,"vAlign"),default="top")
             content=sub(tc,"subList",id="",textDirection="HORIZONTAL",lineWrap="BREAK",vertAlign={"center":"CENTER","bottom":"BOTTOM"}.get(va,"TOP"),linkListIDRef=0,linkListNextIDRef=0,textWidth=0,textHeight=0,hasTextRef=0,hasNumRef=0)
             write_blocks(content,cell.get("blocks", []))

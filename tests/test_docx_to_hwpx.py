@@ -364,7 +364,7 @@ class ConversionTests(unittest.TestCase):
         footer_refs = {ref.get(w('type')): ref.get('{%s}id' % R) for ref in sect.findall(w('footerReference'))}
         self.assertNotEqual(footer_refs['first'], footer_refs['default'])
 
-    def test_distinct_nonempty_first_page_story_is_rejected(self):
+    def test_distinct_nonempty_first_page_story_reports_loss(self):
         original, source, result = (self.dir / n for n in ('base.docx', 'first-only.docx', 'first-only.hwpx'))
         source_docx(original)
         def edit(root):
@@ -373,8 +373,24 @@ class ConversionTests(unittest.TestCase):
             sect.find(w('headerReference')).set(w('type'), 'first')
             LX.SubElement(sect, w('titlePg'))
         rewrite(original, source, edit)
-        self.invoke('docx-to-hwpx', source, '-o', result, exit_code=1)
-        self.assertFalse(result.exists())
+        # Check the real source reference and its content independently of the
+        # converter's projected semantic comparison.
+        source_section = xmlpart(source, MAIN).find('.//' + w('sectPr'))
+        source_ref = source_section.find(w('headerReference'))
+        self.assertEqual(source_ref.get(w('type')), 'first')
+        self.assertEqual(source_ref.get('{%s}id' % R), 'h')
+        self.assertIn('머리말', ''.join(xmlpart(source, 'word/header1.xml').itertext()))
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        comparison = report['verification']['semantic_comparison']
+        self.assertTrue(report['verification']['ok'])
+        self.assertTrue(comparison['equal'])  # Compared projection, not full source fidelity.
+        self.assertFalse(comparison['text_equal'])
+        self.assertFalse(comparison['full_text_fidelity'])
+        self.assertIn('section[0]/headers/distinct_first_page_story', comparison['lossy_features'])
+        self.assertTrue(any(x.get('feature') == 'distinct_first_page_header' for x in report['warnings']))
+        header = xmlpart(result, SECTION).find('.//hp:header', NS)
+        self.assertNotIn('머리말', ''.join(header.itertext()))
+        self.assertIn('투자 검토', ''.join(xmlpart(result, SECTION).itertext()))
 
     def test_even_header_activation_and_empty_odd_story(self):
         original, source, result, forward = (self.dir / n for n in ('base.docx', 'even.docx', 'even.hwpx', 'even-forward.docx'))
@@ -425,7 +441,21 @@ class ConversionTests(unittest.TestCase):
                 if ref.get(w('type')) == 'even':
                     sect.remove(ref)
         rewrite(same, differs, different_even)
-        self.invoke('docx-to-hwpx', differs, '-o', self.dir / 'parity-diff.hwpx', exit_code=1)
+        parity_out = self.dir / 'parity-diff.hwpx'
+        parity_report = self.invoke('docx-to-hwpx', differs, '-o', parity_out, '--verify')
+        comparison = parity_report['verification']['semantic_comparison']
+        self.assertTrue(parity_report['verification']['ok'])
+        self.assertFalse(comparison['full_text_fidelity'])
+        self.assertIn('section[0]/headers/distinct_first_page_story', comparison['lossy_features'])
+        self.assertTrue(any(x.get('feature') == 'distinct_first_page_header' for x in parity_report['warnings']))
+        headers = {n.get('applyPageType'): ''.join(n.itertext())
+                   for n in xmlpart(parity_out, SECTION).findall('.//hp:header', NS)}
+        self.assertIn('머리말', headers['ODD_PAGE'])
+        self.assertEqual(headers['EVEN_PAGE'], '')
+        section_source = xmlpart(differs, MAIN).find('.//' + w('sectPr'))
+        refs = {ref.get(w('type')): ref.get('{%s}id' % R) for ref in section_source.findall(w('headerReference'))}
+        self.assertEqual(refs['first'], refs['default'])
+        self.assertNotIn('even', refs)
 
     def test_mode_a_existing_output_and_same_path(self):
         source, result = self.dir / 'source.docx', self.dir / 'out.hwpx'
@@ -615,6 +645,649 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'previous')
         self.invoke('roundtrip', edited, '--template', template, '-o', target, '--overwrite')
         self.assertEqual(target.read_bytes(), template.read_bytes())
+
+
+    def test_mode_a_image_normalization_and_pixel_verification(self):
+        import io
+        from PIL import Image, features
+
+        original = self.dir / 'image-original.docx'
+        source_docx(original)
+        for fmt, ext, mime in [('GIF', 'gif', 'image/gif'), ('BMP', 'bmp', 'image/bmp'),
+                               ('TIFF', 'tiff', 'image/tiff'), ('WEBP', 'webp', 'image/webp'),
+                               ('JPEG', 'jpg', 'image/jpeg')]:
+            if fmt == 'WEBP' and not features.check('webp'):
+                continue
+            with self.subTest(format=fmt):
+                image = Image.new('RGB', (3, 2), (52, 127, 201))
+                if fmt in ('GIF', 'TIFF', 'WEBP'):
+                    image = image.convert('RGBA')
+                    image.putpixel((1, 1), (50, 100, 150, 0))
+                buf = io.BytesIO()
+                image.save(buf, format=fmt, lossless=True) if fmt == 'WEBP' else image.save(buf, format=fmt)
+                data = buf.getvalue()
+                source = self.dir / ('image-' + ext + '.docx')
+                dest = self.dir / ('image-' + ext + '.hwpx')
+                with ZipFile(original) as src, ZipFile(source, 'w', ZIP_DEFLATED) as out:
+                    for entry in src.infolist():
+                        raw = src.read(entry)
+                        name = entry.filename
+                        if name == 'word/media/one.png':
+                            name, raw = 'word/media/one.' + ext, data
+                        elif name == 'word/_rels/document.xml.rels':
+                            raw = raw.replace(b'media/one.png', ('media/one.' + ext).encode())
+                        elif name == '[Content_Types].xml':
+                            types = ET.fromstring(raw)
+                            ET.SubElement(types, '{%s}Default' % CT, Extension=ext, ContentType=mime)
+                            raw = ET.tostring(types)
+                        out.writestr(name, raw)
+                result = self.invoke('docx-to-hwpx', source, '-o', dest)
+                self.assertTrue(result['verification']['checks']['source_docx_semantics'])
+                with ZipFile(dest) as z:
+                    media = next(n for n in z.namelist() if n.startswith('BinData/'))
+                    embedded = z.read(media)
+                    manifest = ET.fromstring(z.read('Contents/content.hpf'))
+                    items = [e for e in manifest.iter() if e.get('href', '').startswith('BinData/')]
+                    self.assertEqual(items[0].get('media-type'), 'image/jpeg' if fmt == 'JPEG' else 'image/png')
+                if fmt == 'JPEG':
+                    self.assertEqual(embedded, data)
+                else:
+                    self.assertTrue(embedded.startswith(b'\x89PNG\r\n\x1a\n'))
+                    with Image.open(io.BytesIO(data)) as a, Image.open(io.BytesIO(embedded)) as b:
+                        self.assertEqual(a.convert('RGBA').tobytes(), b.convert('RGBA').tobytes())
+                    altered = self.dir / ('altered-' + ext + '.hwpx')
+                    bad = io.BytesIO()
+                    Image.new('RGBA', (3, 2), (0, 0, 0, 255)).save(bad, 'PNG')
+                    with ZipFile(dest) as src, ZipFile(altered, 'w') as out:
+                        for entry in src.infolist():
+                            out.writestr(entry, bad.getvalue() if entry.filename == media else src.read(entry))
+                    check = verify_hwpx(altered, source_docx=source)
+                    self.assertFalse(check['checks']['source_docx_semantics'])
+                    self.assertIn('pixels differ', check['semantic_comparison']['first_difference'])
+
+    def test_mode_a_unrenderable_vector_skipped_with_explicit_warning(self):
+        original, source, dest = (self.dir / n for n in ('vector-original.docx', 'vector.docx', 'vector.hwpx'))
+        source_docx(original)
+        with ZipFile(original) as src, ZipFile(source, 'w', ZIP_DEFLATED) as out:
+            for entry in src.infolist():
+                name, raw = entry.filename, src.read(entry)
+                if name == 'word/media/one.png':
+                    name, raw = 'word/media/one.emf', b'not-rasterizable-vector'
+                elif name == 'word/_rels/document.xml.rels':
+                    raw = raw.replace(b'media/one.png', b'media/one.emf')
+                out.writestr(name, raw)
+        result = self.invoke('docx-to-hwpx', source, '-o', dest)
+        warnings = [w for w in result['warnings'] if w.get('kind') == 'unsupported_image_format_skipped']
+        self.assertEqual([w['part'] for w in warnings], ['word/media/one.emf'])
+        self.assertTrue(result['verification']['ok'])
+        self.assertEqual(result['verification']['semantic_comparison']['skipped_image_parts'], ['word/media/one.emf'])
+        self.assertTrue(verify_hwpx(dest)['ok'])
+        self.assertFalse(verify_hwpx(dest, source_docx=source)['ok'])
+        self.assertTrue(verify_hwpx(dest, source_docx=source, skipped_image_parts=['word/media/one.emf'])['ok'])
+        self.assertFalse(verify_hwpx(dest, source_docx=source, skipped_image_parts=['word/media/one.emf', 'other.emf'])['ok'])
+        self.assertIn('투자 검토', ''.join(xmlpart(dest, SECTION).itertext()))
+
+    def test_word_objects_and_cached_fields_preserve_visible_text(self):
+        original, source, result = (self.dir / n for n in ('obj-base.docx', 'objects.docx', 'objects.hwpx'))
+        source_docx(original)
+        def edit(root):
+            p = root.find('.//' + w('body') + '/' + w('p'))
+            xml = '''<w:r xmlns:w="%s" xmlns:v="urn:schemas-microsoft-com:vml"><w:pict>
+                <v:roundrect><v:textbox><w:txbxContent><w:p><w:r><w:t>Textbox A</w:t></w:r></w:p>
+                <w:p><w:r><w:t>Textbox B</w:t></w:r></w:p></w:txbxContent></v:textbox></v:roundrect>
+                </w:pict><w:object/></w:r>''' % W
+            p.append(LX.fromstring(xml))
+            p.append(LX.fromstring(('''<w:fldSimple xmlns:w="%s" w:instr=" TOC ">
+                <w:r><w:t>Cached simple</w:t></w:r></w:fldSimple>''') % W))
+            for typ, val in (('begin', None), ('instr', ' REF target '), ('separate', None),
+                             ('text', 'Cached complex'), ('end', None)):
+                r = LX.SubElement(p, w('r'))
+                if typ in ('begin', 'separate', 'end'):
+                    LX.SubElement(r, w('fldChar')).set(w('fldCharType'), typ)
+                else:
+                    LX.SubElement(r, w('instrText' if typ == 'instr' else 't')).text = val
+        rewrite(original, source, edit)
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        self.assertTrue(report['verification']['ok'])
+        text = ''.join(xmlpart(result, SECTION).itertext())
+        for value in ('Textbox A', 'Textbox B', 'Cached simple', 'Cached complex', '투자 검토', '안쪽 표'):
+            self.assertIn(value, text)
+        self.assertNotIn('REF target', text)
+        self.assertTrue(any(x.get('kind') == 'unsupported_word_object_skipped' for x in report['warnings']))
+        self.assertTrue(any(x.get('feature') == 'field' for x in report['warnings']))
+
+    def test_distinct_first_page_story_and_inherited_regular_story(self):
+        original, source, result = (self.dir / n for n in ('first-base.docx', 'first-story.docx', 'first-story.hwpx'))
+        source_docx(original)
+        def edit(root):
+            body = root.find(w('body'))
+            final = body.find(w('sectPr'))
+            first = deepcopy(final)
+            first.find(w('headerReference')).set(w('type'), 'first')
+            LX.SubElement(first, w('titlePg'))
+            para = body.find(w('p'))
+            para.find(w('pPr')).append(first)
+            # The first section has only a first-page header; the second inherits
+            # it but has a default header and no titlePg.
+            LX.SubElement(final, w('type')).set(w('val'), 'continuous')
+        rewrite(original, source, edit)
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        self.assertTrue(report['verification']['ok'])
+        comparison = report['verification']['semantic_comparison']
+        self.assertTrue(comparison['equal'])
+        self.assertFalse(comparison['text_equal'])
+        self.assertFalse(comparison['full_text_fidelity'])
+        self.assertIn('section[0]/headers/distinct_first_page_story', comparison['lossy_features'])
+        features = [x.get('feature') for x in report['warnings']]
+        self.assertIn('distinct_first_page_header', features)
+        self.assertIn('continuous_section', features)
+        first, second = (xmlpart(result, 'Contents/section%d.xml' % i) for i in range(2))
+        self.assertNotIn('머리말', ''.join(first.find('.//hp:header', NS).itertext()))
+        self.assertIn('머리말', ''.join(second.find('.//hp:header', NS).itertext()))
+        self.assertIn('투자 검토', ''.join(first.itertext()))
+        self.assertIn('목록', ''.join(second.itertext()))
+        corrupt = self.dir / 'first-corrupt.hwpx'
+        def tamper(root):
+            root.find('.//' + qn('hp', 'header') + '//' + qn('hp', 't')).text = 'changed'
+        rewrite(result, corrupt, tamper, part='Contents/section1.xml')
+        self.assertFalse(self.invoke('verify-hwpx', corrupt, '--source-docx', source, exit_code=1)['checks']['source_docx_semantics'])
+
+    def test_alternate_content_prefers_single_choice_and_reports_shape_loss(self):
+        original, source, result = (self.dir / n for n in ('alt-base.docx', 'alt.docx', 'alt.hwpx'))
+        source_docx(original)
+        def edit(root):
+            run = root.find('.//' + w('body') + '/' + w('p') + '/' + w('r'))
+            alt = '''<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:w="%s" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+                <mc:Choice Requires="wps"><w:drawing><wp:inline><w:txbxContent><w:p><w:r><w:t>Choice text</w:t></w:r></w:p></w:txbxContent></wp:inline></w:drawing></mc:Choice>
+                <mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>Fallback text</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback>
+                </mc:AlternateContent>''' % W
+            run.append(LX.fromstring(alt))
+        rewrite(original, source, edit)
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        text = ''.join(xmlpart(result, SECTION).itertext())
+        self.assertIn('Choice text', text)
+        self.assertNotIn('Fallback text', text)
+        self.assertTrue(any(x.get('textbox_text_preserved') for x in report['warnings']))
+
+    def test_complex_field_spans_paragraphs_and_keeps_cached_results(self):
+        original, source, result = (self.dir / n for n in ('field-base.docx', 'field.docx', 'field.hwpx'))
+        source_docx(original)
+        def edit(root):
+            body = root.find(w('body'))
+            final = body.find(w('sectPr'))
+            for xml in (
+                '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> TOC </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>Result one</w:t></w:r></w:p>',
+                '<w:p><w:r><w:t>Result two</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>'):
+                body.insert(body.index(final), LX.fromstring('<root xmlns:w="%s">' % W + xml + '</root>')[0])
+        rewrite(original, source, edit)
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        text = ''.join(xmlpart(result, SECTION).itertext())
+        self.assertIn('Result one', text)
+        self.assertIn('Result two', text)
+        self.assertNotIn('TOC', text)
+        self.assertFalse(any(x.get('feature') in ('unclosed_field', 'unmatched_field_end') for x in report['warnings']))
+
+    def test_unsupported_floating_layout_preserves_picture_inline(self):
+        original, source, result = (self.dir / n for n in ('anchor-base.docx', 'anchor.docx', 'anchor.hwpx'))
+        source_docx(original)
+        def edit(root):
+            wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+            inline = root.find('.//' + wp + 'inline')
+            inline.tag = wp + 'anchor'
+            # Omitting anchor positioning forces the deliberate inline fallback.
+        rewrite(original, source, edit)
+        report = self.invoke('docx-to-hwpx', source, '-o', result, '--verify')
+        self.assertTrue(report['verification']['ok'])
+        self.assertTrue(any(x.get('feature') == 'floating_image_layout' and x.get('fallback') == 'inline'
+                            for x in report['warnings']))
+        pic = xmlpart(result, SECTION).find('.//hp:pic', NS)
+        self.assertIsNotNone(pic)
+        self.assertEqual(pic.find('hp:pos', NS).get('treatAsChar'), '1')
+
+    def test_number_formats_and_fallback_diagnostics(self):
+        formats = {
+            'decimalEnclosedCircle': 'CIRCLED_DIGIT', 'ganada': 'HANGUL_SYLLABLE',
+            'koreanCounting': 'HANGUL_SYLLABLE', 'koreanLegal': 'HANGUL_SYLLABLE',
+            'koreanDigital': 'HANGUL_SYLLABLE', 'chosung': 'HANGUL_PHONETIC',
+            'ideographTraditional': 'HANJA_DIGIT', 'chineseCounting': 'HANJA_DIGIT',
+            'ideographDigital': 'HANJA_DIGIT', 'circledLowerLetter': 'CIRCLED_LATIN_SMALL',
+            'circledUpperLetter': 'CIRCLED_LATIN_CAPITAL', 'upperLetter': 'LATIN_CAPITAL',
+            'lowerLetter': 'LATIN_SMALL', 'upperRoman': 'ROMAN_CAPITAL',
+            'lowerRoman': 'ROMAN_SMALL', 'decimal': 'DIGIT', 'none': 'DIGIT',
+            'unknownFormat': 'DIGIT',
+        }
+        original = self.dir / 'number_original.docx'
+        source_docx(original)
+        for fmt, expected in formats.items():
+            with self.subTest(format=fmt):
+                source, output = self.dir / (fmt + '.docx'), self.dir / (fmt + '.hwpx')
+                def change(root):
+                    root.find('.//' + w('numFmt')).set(w('val'), fmt)
+                rewrite(original, source, change, part='word/numbering.xml')
+                report = self.invoke('docx-to-hwpx', source, '-o', output, '--verify')
+                heads = xmlpart(output, HEAD).findall('.//hh:numbering/hh:paraHead', NS)
+                self.assertTrue(heads)
+                self.assertEqual(heads[0].get('numFormat'), expected)
+                if fmt == 'none': self.assertFalse(heads[0].text)
+                warnings = [x for x in report['warnings'] if x.get('kind') == 'fallback_numbering_format']
+                self.assertEqual(bool(warnings), fmt == 'unknownFormat')
+                if warnings: self.assertEqual((warnings[0]['format'], warnings[0]['fallback']), (fmt, 'DIGIT'))
+
+    def test_bullet_is_preserved(self):
+        original, source, output = (self.dir / n for n in ('bullet_original.docx', 'bullet.docx', 'bullet.hwpx'))
+        source_docx(original)
+        def change(root):
+            root.find('.//' + w('numFmt')).set(w('val'), 'bullet')
+            root.find('.//' + w('lvlText')).set(w('val'), '•')
+        rewrite(original, source, change, part='word/numbering.xml')
+        report = self.invoke('docx-to-hwpx', source, '-o', output, '--verify')
+        self.assertEqual(xmlpart(output, HEAD).find('.//hh:bullet', NS).get('char'), '•')
+        self.assertTrue(any(x.get('kind') == 'ignored_bullet_start' for x in report['warnings']))
+
+    def test_mixed_bullet_and_numbering_levels(self):
+        original, numbered, source, output = (self.dir / n for n in
+            ('mixed_original.docx', 'mixed_numbering.docx', 'mixed.docx', 'mixed.hwpx'))
+        source_docx(original)
+        def change_numbers(root):
+            abstract = root.find('.//' + w('abstractNum'))
+            lvl = LX.SubElement(abstract, w('lvl'), {w('ilvl'): '1'})
+            LX.SubElement(lvl, w('start'), {w('val'): '3'})
+            LX.SubElement(lvl, w('numFmt'), {w('val'): 'bullet'})
+            LX.SubElement(lvl, w('lvlText'), {w('val'): '•'})
+        rewrite(original, numbered, change_numbers, part='word/numbering.xml')
+        def change_body(root):
+            body = root.find(w('body'))
+            p = LX.Element(w('p'))
+            ppr = LX.SubElement(p, w('pPr'))
+            num = LX.SubElement(ppr, w('numPr'))
+            LX.SubElement(num, w('ilvl'), {w('val'): '1'})
+            LX.SubElement(num, w('numId'), {w('val'): '7'})
+            LX.SubElement(LX.SubElement(p, w('r')), w('t')).text = 'Second level'
+            body.insert(2, p)
+        rewrite(numbered, source, change_body)
+        report = self.invoke('docx-to-hwpx', source, '-o', output, '--verify')
+        head = xmlpart(output, HEAD)
+        self.assertIsNotNone(head.find('.//hh:numbering', NS))
+        self.assertEqual(head.find('.//hh:bullet', NS).get('char'), '•')
+        headings = {x.get('type') for x in head.findall('.//hh:heading', NS)}
+        self.assertTrue({'NUMBER', 'BULLET'} <= headings)
+        kinds = {x.get('kind') for x in report['warnings']}
+        self.assertTrue({'mixed_numbering_levels', 'ignored_bullet_start'} <= kinds)
+
+    def test_cell_and_paragraph_pattern_shading(self):
+        original, source, output = (self.dir / n for n in ('shading_original.docx', 'shading.docx', 'shading.hwpx'))
+        source_docx(original)
+        def change(root):
+            ppr = root.find('.//' + w('pPr'))
+            LX.SubElement(ppr, w('shd'), {w('val'): 'pct15', w('color'): 'FF0000', w('fill'): 'FFFFFF'})
+            shd = root.find('.//' + w('tcPr') + '/' + w('shd'))
+            shd.set(w('val'), 'pct5'); shd.set(w('color'), 'auto'); shd.set(w('fill'), 'auto')
+        rewrite(original, source, change)
+        report = self.invoke('docx-to-hwpx', source, '-o', output, '--verify')
+        head = xmlpart(output, HEAD)
+        colors = [x.get('faceColor') for x in head.findall('.//hc:winBrush', NS)]
+        self.assertIn('#FFD9D9', colors)
+        self.assertIn('#F2F2F2', colors)
+        patterns = {x.get('pattern') for x in report['warnings'] if x.get('kind') == 'approximated_shading_pattern'}
+        self.assertTrue({'pct15', 'pct5'} <= patterns)
+        para_refs = {x.get('borderFillIDRef') for x in head.findall('.//hh:paraPr/hh:border', NS)}
+        red_ids = {x.get('id') for x in head.findall('.//hh:borderFill', NS)
+                   if x.find('.//hc:winBrush', NS) is not None
+                   and x.find('.//hc:winBrush', NS).get('faceColor') == '#FFD9D9'}
+        self.assertTrue(para_refs & red_ids)
+
+    def test_shading_percentages_and_stripes(self):
+        from hwp_docx_ai.hwpx_write_styles import StylePool
+        doc = {'sections': []}
+        pool = StylePool(doc)
+        for pattern, expected in [('pct12', '#DFDFDF'), ('pct37', '#9F9F9F'),
+                                  ('pct95', '#0D0D0D'), ('thinHorzStripe', '#DFDFDF'),
+                                  ('solid', '#000000'), ('clear', '#FFFFFF')]:
+            with self.subTest(pattern=pattern):
+                shd = ET.Element(w('shd'), {w('val'): pattern, w('fill'): 'FFFFFF', w('color'): '000000'})
+                ident = pool.border_id(shading=shd)
+                node = next(x for x in pool._pool('borderFills') if x.get('id') == ident)
+                self.assertEqual(node.find('.//hc:winBrush', NS).get('faceColor'), expected)
+        self.assertTrue(any(x.get('pattern') == 'thinHorzStripe' for x in doc['diagnostics']))
+
+    def test_ratio_and_spacing_from_effective_run(self):
+        original, source, output = (self.dir / n for n in ('run_original.docx', 'run.docx', 'run.hwpx'))
+        source_docx(original)
+        def change(root):
+            rpr = root.find('.//' + w('rPr'))
+            LX.SubElement(rpr, w('w'), {w('val'): '95'})
+            LX.SubElement(rpr, w('spacing'), {w('val'): '-13'})
+        rewrite(original, source, change)
+        self.invoke('docx-to-hwpx', source, '-o', output, '--verify')
+        head = xmlpart(output, HEAD)
+        # Effective size is inherited 26 half-points (13 pt), so -13 twips is -5%.
+        nodes = [x for x in head.findall('.//hh:charPr', NS)
+                 if x.find('hh:ratio', NS).get('hangul') == '95']
+        self.assertTrue(nodes)
+        for node in nodes:
+            for lang in ('hangul', 'latin', 'hanja', 'japanese', 'other', 'symbol', 'user'):
+                self.assertEqual(node.find('hh:ratio', NS).get(lang), '95')
+                self.assertEqual(node.find('hh:spacing', NS).get(lang), '-5')
+
+    def test_late_style_diagnostics_are_reported(self):
+        from hwp_docx_ai.hwpx_writer import _Writer
+        document = {'sections': []}
+        writer = _Writer(document)
+        shading = ET.Element(w('shd'), {w('val'): 'pct20', w('fill'): 'FFFFFF'})
+        writer.pool.border_id(shading=shading)
+        self.assertIs(writer.warnings, document['diagnostics'])
+        self.assertTrue(any(x.get('pattern') == 'pct20' for x in writer.warnings))
+
+    def test_forward_number_formats_are_sdk_valid(self):
+        original = self.dir / 'forward_numbers_original.docx'
+        source_docx(original)
+        for fmt, expected in [('ideographTraditional', 'ideographTraditional'),
+                              ('circledLowerLetter', 'lowerLetter'),
+                              ('circledUpperLetter', 'upperLetter'),
+                              ('chosung', 'koreanCounting')]:
+            with self.subTest(format=fmt):
+                source = self.dir / (fmt + '_source.docx')
+                intermediate = self.dir / (fmt + '_intermediate.hwpx')
+                output = self.dir / (fmt + '_forward.docx')
+                def change(root): root.find('.//' + w('numFmt')).set(w('val'), fmt)
+                rewrite(original, source, change, part='word/numbering.xml')
+                self.invoke('docx-to-hwpx', source, '-o', intermediate, '--verify')
+                report = self.invoke('convert', intermediate, '-o', output, '--verify')
+                assert_sdk_clean(self, report['verification']['open_xml_sdk'])
+                fmts = [x.get(w('val')) for x in xmlpart(output, 'word/numbering.xml').iter(w('numFmt'))]
+                self.assertIn(expected, fmts)
+
+    def test_none_numbering_survives_forward_conversion(self):
+        original, source, mid, output = (self.dir / n for n in
+            ('none_original.docx', 'none_source.docx', 'none_mid.hwpx', 'none_forward.docx'))
+        source_docx(original)
+        def change(root): root.find('.//' + w('numFmt')).set(w('val'), 'none')
+        rewrite(original, source, change, part='word/numbering.xml')
+        self.invoke('docx-to-hwpx', source, '-o', mid, '--verify')
+        head = xmlpart(mid, HEAD).find('.//hh:numbering/hh:paraHead', NS)
+        self.assertIsNotNone(head)
+        self.assertFalse(head.text)
+        report = self.invoke('convert', mid, '-o', output, '--verify')
+        assert_sdk_clean(self, report['verification']['open_xml_sdk'])
+        numbering = xmlpart(output, 'word/numbering.xml')
+        levels = [x for x in numbering.findall('.//w:lvl', NS)
+                  if x.get(w('ilvl')) == '0' and x.find(w('numFmt')).get(w('val')) == 'none']
+        self.assertEqual(len(levels), 1)
+        self.assertEqual(levels[0].find(w('lvlText')).get(w('val')), '')
+        self.assertEqual(levels[0].find(w('suff')).get(w('val')), 'nothing')
+        absent = [x for x in numbering.findall('.//w:lvl', NS)
+                  if x.get(w('ilvl')) == '1']
+        self.assertEqual(len(absent), 1)
+        self.assertEqual(absent[0].find(w('numFmt')).get(w('val')), 'decimal')
+        self.assertEqual(absent[0].find(w('lvlText')).get(w('val')), '%2.')
+        self.assertIn('목록', ''.join(xmlpart(output, MAIN).itertext()))
+
+    def test_visible_numbering_keeps_label(self):
+        original, mid, output = (self.dir / n for n in
+            ('visible_original.docx', 'visible_mid.hwpx', 'visible_forward.docx'))
+        source_docx(original)
+        self.invoke('docx-to-hwpx', original, '-o', mid, '--verify')
+        report = self.invoke('convert', mid, '-o', output, '--verify')
+        assert_sdk_clean(self, report['verification']['open_xml_sdk'])
+        levels = [x for x in xmlpart(output, 'word/numbering.xml').findall('.//w:lvl', NS)
+                  if x.get(w('ilvl')) == '0' and x.find(w('start')).get(w('val')) == '4']
+        self.assertEqual(len(levels), 1)
+        self.assertEqual(levels[0].find(w('numFmt')).get(w('val')), 'decimal')
+        self.assertEqual(levels[0].find(w('lvlText')).get(w('val')), '%1.')
+
+    def _vml_preview_fixture(self, kind, style, rid='picture'):
+        original, source = self.dir / ('base-' + kind + '.docx'), self.dir / (kind + '.docx')
+        source_docx(original)
+        def edit(root):
+            p = root.find('.//' + w('body') + '/' + w('p'))
+            xml = '''<w:r xmlns:w="%s" xmlns:r="%s" xmlns:v="urn:schemas-microsoft-com:vml"
+                xmlns:o="urn:schemas-microsoft-com:office:office"><w:%s><v:shape style="%s">
+                <v:imagedata r:id="%s"/><v:textbox><w:txbxContent><w:p><w:r><w:t>Preview text</w:t>
+                </w:r></w:p></w:txbxContent></v:textbox></v:shape><o:OLEObject r:id="unrelated"/>
+                </w:%s></w:r>''' % (W, R, kind, style, rid, kind)
+            p.append(LX.fromstring(xml))
+        rewrite(original, source, edit)
+        return source
+
+    def test_ole_and_pict_preview_semantics_forward_and_intrinsic(self):
+        for kind, style, expected in [('object', 'width:150pt;height:80pt', ('15000', '8000')),
+                                      ('pict', '', ('75', '75'))]:
+            with self.subTest(kind=kind):
+                source = self._vml_preview_fixture(kind, style)
+                mid, output = self.dir / (kind + '.hwpx'), self.dir / (kind + '-forward.docx')
+                report = self.invoke('docx-to-hwpx', source, '-o', mid, '--verify')
+                self.assertTrue(report['verification']['checks']['source_docx_semantics'])
+                pictures = xmlpart(mid, SECTION).findall('.//hp:pic', NS)
+                self.assertEqual(len(pictures), 2)  # Existing DrawingML plus exactly one VML preview.
+                self.assertEqual((pictures[0].find('hp:sz', NS).get('width'),
+                                  pictures[0].find('hp:sz', NS).get('height')), expected)
+                self.assertIn('Preview text', ''.join(xmlpart(mid, SECTION).itertext()))
+                self.assertTrue(any(x.get('feature') == 'vml_preview_layout' for x in report['warnings']))
+                if kind == 'object':
+                    self.assertTrue(any(x.get('feature') == 'ole_object_payload_skipped' for x in report['warnings']))
+                else:
+                    self.assertTrue(any(x.get('feature') == 'vml_preview_intrinsic_dimensions' for x in report['warnings']))
+                forward = self.invoke('convert', mid, '-o', output, '--verify')
+                assert_sdk_clean(self, forward['verification']['open_xml_sdk'])
+                self.assertEqual(len(list(xmlpart(output, MAIN).iter('{http://schemas.openxmlformats.org/drawingml/2006/main}blip'))), 2)
+                if kind == 'object':
+                    from io import BytesIO
+                    from PIL import Image
+                    altered = self.dir / 'tampered.hwpx'
+                    replacement = BytesIO()
+                    Image.new('RGB', (1, 1), (255, 0, 0)).save(replacement, 'PNG')
+                    with ZipFile(mid) as src, ZipFile(altered, 'w') as dst:
+                        for entry in src.infolist():
+                            dst.writestr(entry, replacement.getvalue() if entry.filename.startswith('BinData/') else src.read(entry))
+                    self.assertFalse(verify_hwpx(altered, source_docx=source)['checks']['source_docx_semantics'])
+
+    def test_external_preview_is_skipped_and_never_fetched(self):
+        source = self._vml_preview_fixture('object', 'width:150pt;height:80pt', rid='remote')
+        changed = self.dir / 'external.docx'
+        def edit(root):
+            rel = LX.SubElement(root, '{http://schemas.openxmlformats.org/package/2006/relationships}Relationship')
+            rel.set('Id', 'remote'); rel.set('Type', R + '/image')
+            rel.set('Target', 'https://example.invalid/preview.png'); rel.set('TargetMode', 'External')
+        rewrite(source, changed, edit, part='word/_rels/document.xml.rels')
+        mid = self.dir / 'external.hwpx'
+        report = self.invoke('docx-to-hwpx', changed, '-o', mid, '--verify')
+        self.assertTrue(any(x.get('feature') == 'external_or_missing_vml_image' for x in report['warnings']))
+        self.assertEqual(len(xmlpart(mid, SECTION).findall('.//hp:pic', NS)), 1)
+        self.assertIn('Preview text', ''.join(xmlpart(mid, SECTION).itertext()))
+        self.assertTrue(verify_hwpx(mid, source_docx=changed)['ok'])
+
+from hwp_docx_ai.hwpx_write_tables import _grid, _checked_borders, child, val
+from hwp_docx_ai.hwpx_writer import docx_to_hwpx
+
+def _grid_table_cell(span=1, merge=None, content=False, shade=None, border=None):
+ cp=ET.Element(w('tcPr'))
+ if span!=1:ET.SubElement(cp,w('gridSpan'),{w('val'):str(span)})
+ if merge is not None:ET.SubElement(cp,w('vMerge'),{w('val'):merge})
+ if shade:ET.SubElement(cp,w('shd'),{w('val'):'clear',w('fill'):shade})
+ if border:
+  b=ET.SubElement(cp,w('tcBorders'));ET.SubElement(b,w(border[0]),{w('val'):border[1]})
+ return {'tcPr':cp,'blocks':[{'kind':'p','runs':[{'items':[{'kind':'text','text':'x'}]}]}] if content else []}
+
+def _grid_table_fixture(rows,grid=(1000,1000)):
+ return {'rows':[{'trPr':None,'cells':r} for r in rows],'grid':list(grid),'part':'word/document.xml'}
+
+class TableGridRegression(unittest.TestCase):
+ def setUp(self):
+  tmp = tempfile.TemporaryDirectory(prefix='table_grid_')
+  self.addCleanup(tmp.cleanup)
+  self.dir = Path(tmp.name)
+ def test_conflict_is_warned_and_both_edges_retained(self):
+  t=_grid_table_fixture([[_grid_table_cell(border=('right','single')),_grid_table_cell(border=('left','double'))]])
+  widths,origins=_grid(t); warnings=[];_checked_borders(t,widths,origins,warnings)
+  self.assertEqual(val(child(origins[0][0]['borders'],'right')),'single')
+  self.assertEqual(val(child(origins[0][1]['borders'],'left')),'double')
+  self.assertEqual(warnings[0]['feature'],'adjacent_cell_borders');self.assertEqual(warnings[0]['count'],1)
+ def test_merged_shading_and_side_appearance_warning(self):
+  t=_grid_table_fixture([[_grid_table_cell(span=2,merge='restart',shade='AAAAAA',border=('left','single'))],
+           [_grid_table_cell(span=2,merge='continue',shade='BBBBBB',border=('left','double'))]])
+  widths,origins=_grid(t);warnings=[];_checked_borders(t,widths,origins,warnings)
+  self.assertEqual(origins[0][0]['rowspan'],2)
+  self.assertEqual({x['feature'] for x in warnings},{'merged_cell_border','merged_cell_shading'})
+  self.assertEqual(val(origins[0][0]['shade'],'fill'),'AAAAAA')
+ def test_malformed_geometry_and_content_still_rejected(self):
+  cases=[_grid_table_fixture([[_grid_table_cell(merge='continue'),_grid_table_cell()]]), _grid_table_fixture([[_grid_table_cell(merge='restart'),_grid_table_cell()],[_grid_table_cell(merge='continue',content=True),_grid_table_cell()]]), _grid_table_fixture([[_grid_table_cell(span=3)]]), _grid_table_fixture([[_grid_table_cell()]],grid=(0,0))]
+  for bad in cases:
+   with self.subTest(bad=bad), self.assertRaises(ValueError):_grid(bad)
+ def test_sparse_fixture_verified_and_nonempty_filler_detected(self):
+  src=self.dir/'sparse-input.docx';changed=self.dir/'sparse.docx';out=self.dir/'sparse.hwpx';bad=self.dir/'sparse-tampered.hwpx'
+  source_docx(src)
+  def edit(root):
+   ns={'w':w('x')[1:-2]};table=root.find('.//w:tbl',ns)
+   xml='''<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tblPr/><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr><w:tc><w:tcPr><w:tcBorders><w:right w:val="single"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcBorders><w:left w:val="double"/></w:tcBorders></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:trPr><w:gridAfter w:val="1"/></w:trPr><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>D</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'''
+   node=LX.fromstring(xml.encode())
+   row=node.find('{%s}tr' % ns['w'])
+   ex=LX.fromstring(('''<w:tblPrEx xmlns:w="%s"><w:tblCellMar><w:left w:type="dxa" w:w="15"/></w:tblCellMar><w:tblLook w:val="04A0"/></w:tblPrEx>''' % ns['w']).encode())
+   row.insert(0,ex)
+   table.getparent().replace(table,node)
+  rewrite(src,changed,edit)
+  result=docx_to_hwpx(changed,out,overwrite=True)
+  self.assertTrue(result['ok'],result.get('error'));self.assertTrue(result['verification']['semantic_comparison']['equal'])
+  self.assertEqual({x.get('feature') for x in result['warnings'] if x.get('kind','').startswith('degraded_table')},{'omitted_grid_slots','adjacent_cell_borders'})
+  self.assertTrue(any(x.get('feature')=='table_row_properties' and x.get('properties')==['tblLook'] for x in result['warnings']))
+  with ZipFile(out) as z, ZipFile(bad,'w') as dest:
+   for info in z.infolist():
+    data=z.read(info.filename)
+    if info.filename=='Contents/section0.xml':
+     root=ET.fromstring(data);filler=root.find('.//'+qn('hp','tbl')+'/'+qn('hp','tr')+'/'+qn('hp','tc'))
+     self.assertEqual(filler.get('hasMargin'),'1')
+     self.assertEqual(filler.find(qn('hp','cellMargin')).get('left'),'75')
+     filler.find('.//'+qn('hp','t')).text='unexpected'
+     data=ET.tostring(root,encoding='utf-8',xml_declaration=True)
+    dest.writestr(info,data)
+  self.assertFalse(verify_hwpx(bad,source_docx=changed)['checks']['source_docx_semantics'])
+
+
+from hwp_docx_ai.docx_source import resolve_pct_grid
+from hwp_docx_ai.pua_map import symbol_font_glyphs
+
+
+def _pct_cell(kind, width, span=1, text='x'):
+    span_xml = f'<w:gridSpan w:val="{span}"/>' if span != 1 else ''
+    return (f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="{kind}"/>{span_xml}</w:tcPr>'
+            f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>')
+
+
+def _pct_table(grid, rows, layout=''):
+    cols = ''.join(f'<w:gridCol w:w="{g}"/>' for g in grid)
+    body = ''.join('<w:tr>' + ''.join(row) + '</w:tr>' for row in rows)
+    return (f'<w:tbl xmlns:w="{W}"><w:tblPr><w:tblW w:w="5000" w:type="pct"/>{layout}</w:tblPr>'
+            f'<w:tblGrid>{cols}</w:tblGrid>{body}</w:tbl>')
+
+
+def _pct_parsed(xml):
+    """Parse a table snippet into the docx_source row shape used by the resolver."""
+    node = ET.fromstring(xml)
+    rows = [{'trPr': tr.find(w('trPr')), 'cells': [{'tcPr': tc.find(w('tcPr'))} for tc in tr.findall(w('tc'))]}
+            for tr in node.findall(w('tr'))]
+    grid = [int(g.get(w('w'))) for g in node.find(w('tblGrid'))]
+    return grid, node.find(w('tblPr')), rows
+
+
+# Auto-fit table: cell pct widths 26/74/74 with a stale 224-twip gridCol.
+_COLLAPSED_PCT_TABLE = ([2339, 6863, 224],
+                  [[_pct_cell('pct', 1300, 2, 'Head'), _pct_cell('pct', 3700, 1, 'Body')],
+                   [_pct_cell('pct', 1300, 1, 'Group'), _pct_cell('pct', 3700, 1, 'Item'),
+                    _pct_cell('pct', 3700, 1, 'Detail')]])
+
+
+class ModeAPolish(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='mode_a_polish_')
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def convert(self, source, output):
+        result = docx_to_hwpx(source, output, overwrite=True)
+        self.assertTrue(result['ok'], result.get('error'))
+        self.assertTrue(result['verification']['ok'])
+        return result
+
+    def test_collapsed_grid_rebuilt_from_pct_widths(self):
+        grid, tblpr, rows = _pct_parsed(_pct_table(*_COLLAPSED_PCT_TABLE))
+        resolved = resolve_pct_grid(grid, tblpr, rows)
+        self.assertEqual(sum(resolved), sum(grid))
+        self.assertEqual(resolved, [1408, 4010, 4008])
+        self.assertGreater(resolved[2], sum(grid) * 0.4)
+
+    def test_pct_resolution_leaves_consistent_dxa_and_fixed_tables(self):
+        consistent = ([1300, 3700], [[_pct_cell('pct', 1300), _pct_cell('pct', 3700)]])
+        dxa = ([2339, 6863, 224], [[_pct_cell('dxa', 2339), _pct_cell('dxa', 6863), _pct_cell('dxa', 224)]])
+        mixed = ([2339, 6863, 224], [[_pct_cell('pct', 1300), _pct_cell('pct', 3700), _pct_cell('dxa', 224)]])
+        for name, (grid_in, rows_in), layout in (('consistent', consistent, ''), ('dxa', dxa, ''), ('mixed', mixed, ''),
+                                                 ('fixed', _COLLAPSED_PCT_TABLE, '<w:tblLayout w:type="fixed"/>')):
+            with self.subTest(name):
+                grid, tblpr, rows = _pct_parsed(_pct_table(grid_in, rows_in, layout))
+                self.assertIsNone(resolve_pct_grid(grid, tblpr, rows))
+
+    def test_collapsed_pct_table_hwpx_width_and_verification(self):
+        original, source, output = (self.dir / n for n in ('pct_original.docx', 'pct.docx', 'pct.hwpx'))
+        source_docx(original)
+        def edit(root):
+            table = root.find('.//' + w('tbl'))
+            table.getparent().replace(table, LX.fromstring(_pct_table(*_COLLAPSED_PCT_TABLE).encode()))
+        rewrite(original, source, edit)
+        result = self.convert(source, output)
+        warnings = [x for x in result['warnings'] if x.get('feature') == 'collapsed_grid_pct_widths']
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]['source_grid'], [2339, 6863, 224])
+        cells = xmlpart(output, SECTION).findall('.//hp:tbl/hp:tr/hp:tc', NS)
+        widths = {(c.find('hp:cellAddr', NS).get('rowAddr'), c.find('hp:cellAddr', NS).get('colAddr')):
+                  int(c.find('hp:cellSz', NS).get('width')) for c in cells}
+        self.assertEqual(widths[('1', '2')], 4008 * 5)
+        self.assertEqual(widths[('0', '0')], (1408 + 4010) * 5)
+
+    def test_dxa_table_width_unchanged(self):
+        original, output = self.dir / 'dxa.docx', self.dir / 'dxa.hwpx'
+        source_docx(original)
+        result = self.convert(original, output)
+        self.assertFalse(any(x.get('feature') == 'collapsed_grid_pct_widths' for x in result['warnings']))
+        outer = xmlpart(output, SECTION).find('.//hp:tbl', NS)
+        self.assertEqual(int(outer.find('hp:sz', NS).get('width')), (1400 + 1600 + 1800) * 5)
+
+    def test_symbol_font_bullet_glyphs(self):
+        cases = [('\xa7', 'Wingdings', '▪'), ('l', 'Wingdings', '●'), ('n', 'Wingdings', '■'),
+                 ('v', 'Wingdings', '❖'), ('\xfc', 'Wingdings', '✓'), ('\xb7', 'Symbol', '•'),
+                 ('', 'Wingdings', '▪'), ('', 'Symbol', '•')]
+        for text, font, expected in cases:
+            with self.subTest(text=text, font=font):
+                self.assertEqual(symbol_font_glyphs(text, font), (expected, []))
+        self.assertEqual(symbol_font_glyphs('\xa7', 'Arial'), ('\xa7', []))
+        self.assertEqual(symbol_font_glyphs('•', 'Symbol'), ('•', []))
+        self.assertEqual(symbol_font_glyphs('P', 'Wingdings 2'), ('P', ['P']))
+
+    def bullet(self, name, text, fonts):
+        original, source, output = (self.dir / n for n in (name + '_original.docx', name + '.docx', name + '.hwpx'))
+        source_docx(original)
+        def change(root):
+            lvl = root.find('.//' + w('lvl'))
+            lvl.find(w('numFmt')).set(w('val'), 'bullet')
+            lvl.find(w('lvlText')).set(w('val'), text)
+            if fonts:
+                rpr = LX.SubElement(lvl, w('rPr'))
+                LX.SubElement(rpr, w('rFonts'), {w('ascii'): fonts, w('hAnsi'): fonts, w('hint'): 'default'})
+        rewrite(original, source, change, part='word/numbering.xml')
+        result = self.convert(source, output)
+        return xmlpart(output, HEAD).find('.//hh:bullet', NS).get('char'), result
+
+    def test_wingdings_section_sign_bullet_becomes_black_small_square(self):
+        char, _ = self.bullet('wingdings', '\xa7', 'Wingdings')
+        self.assertEqual(char, '▪')
+
+    def test_non_symbol_font_section_sign_and_unmapped_bullets_kept(self):
+        char, _ = self.bullet('arial', '\xa7', 'Arial')
+        self.assertEqual(char, '\xa7')
+        char, _ = self.bullet('nofont', '\xa7', None)
+        self.assertEqual(char, '\xa7')
+        char, result = self.bullet('wingdings2', 'P', 'Wingdings 2')
+        self.assertEqual(char, 'P')
+        warning = next(x for x in result['warnings'] if x.get('kind') == 'unmapped_symbol_bullet')
+        self.assertEqual((warning['font'], warning['codes']), ('Wingdings 2', ['U+0050']))
 
 
 if __name__ == '__main__':

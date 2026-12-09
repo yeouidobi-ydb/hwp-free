@@ -7,8 +7,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 import colorsys
+from decimal import Decimal, InvalidOperation
+from io import BytesIO
 import posixpath
 import re
+import warnings
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -25,6 +28,7 @@ PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+V = "urn:schemas-microsoft-com:vml"
 NS = {"w": W, "r": R, "a": A, "wp": WP, "w14": W14}
 
 
@@ -39,6 +43,85 @@ def val(element, name="val", default=None):
 
 def _on(element):
     return val(element, default="1").lower() not in ("0", "false", "off", "no")
+
+
+def _pct_fiftieths(width):
+    """Return an OOXML pct preferred width in fiftieths of a percent."""
+    raw = (val(width, "w") or "").strip()
+    try:
+        if raw.endswith("%"):
+            return round(float(raw[:-1]) * 50)
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def resolve_pct_grid(grid, table_pr, rows):
+    """Rebuild a collapsed tblGrid of an autofit table from pct cell widths.
+
+    Word recomputes autofit layouts from preferred widths, so a stale gridCol
+    can be far narrower than every pct cell in that column. Only tables whose
+    preferred cell widths are all pct (no dxa) and whose grid has a column
+    below a quarter of the pct demand are rebuilt. Each column's demand is the
+    largest single-span pct; a spanning cell adds any shortfall evenly over its
+    columns. Demands over 100 percent scale down proportionally, as autofit
+    does, and the stored grid total is kept. Returns None when unchanged.
+    """
+    count = len(grid)
+    if not count or any(x <= 0 for x in grid) or not rows:
+        return None
+    if val(_child(table_pr, "tblLayout"), "type", "autofit") == "fixed":
+        return None
+    total = sum(grid)
+    demand = [0] * count
+    spanning = []
+    collapsed = False
+    for row in rows:
+        col = _int(val(_child(row.get("trPr"), "gridBefore")))
+        for cell in row.get("cells", []):
+            cp = cell.get("tcPr")
+            span = max(1, _int(val(_child(cp, "gridSpan")), 1))
+            width = _child(cp, "tcW")
+            kind = val(width, "type", "dxa") if width is not None else None
+            if kind == "dxa":
+                return None
+            if kind == "pct" and 0 <= col and col + span <= count:
+                pct = _pct_fiftieths(width)
+                if pct > 0:
+                    if sum(grid[col:col + span]) * 4 < pct * total / 5000:
+                        collapsed = True
+                    if span == 1:
+                        demand[col] = max(demand[col], pct)
+                    else:
+                        spanning.append((col, span, pct))
+            col += span
+    if not collapsed:
+        return None
+    for col, span, pct in spanning:
+        shortfall = pct - sum(demand[col:col + span])
+        if shortfall > 0:
+            for index in range(col, col + span):
+                demand[index] += shortfall / span
+    if any(x <= 0 for x in demand):
+        return None
+    scale = total / sum(demand)
+    resolved = [max(1, int(x * scale)) for x in demand]
+    widest = max(range(count), key=lambda i: resolved[i])
+    resolved[widest] += total - sum(resolved)
+    if resolved[widest] <= 0 or resolved == list(grid):
+        return None
+    return resolved
+
+
+def _child(element, name):
+    return element.find(q("w:" + name)) if element is not None else None
+
+
+def _int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 _TOGGLE = {q("w:" + n) for n in ("b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "vanish", "specVanish")}
@@ -331,7 +414,7 @@ class _Reader:
             result[local] = deepcopy(child) if local in ("pPr", "rPr") else val(child, default="")
         return result
 
-    def paragraph(self, element, owner, table_ppr=None, table_rpr=None):
+    def paragraph(self, element, owner, table_ppr=None, table_rpr=None, field=None):
         direct = element.find(q("w:pPr"))
         sid = val(direct.find(q("w:pStyle"))) if direct is not None else None
         sid = sid or self.default_style("paragraph")
@@ -352,11 +435,113 @@ class _Reader:
         # Level rPr formats the numbering glyph, and pPr/rPr the paragraph mark;
         # neither applies to the paragraph's text runs.
         result = {"kind": "p", "pPr": self.resolve_colors(ppr), "runs": [], "bookmarks": [], "part": owner}
-        field = []
+        own_field = field is None
+        field = [] if field is None else field
         self.paragraph_children(element, owner, paragraph_rpr, result, field)
-        if field:
-            result["runs"].append({"rPr": self.resolve_theme(paragraph_rpr), "items": [{"kind": "unsupported", "value": "unclosed_field"}]})
+        if own_field and field:
+            self.unsupported("unclosed_field", owner)
         return result
+
+    def unsupported(self, feature, owner, **details):
+        self.diagnostics.append({"kind": "degraded_word_feature", "feature": feature,
+                                 "part": owner, **details})
+
+    def vml_previews(self, node, owner, items):
+        """Resolve VML previews strictly through this OPC part's image relationships."""
+        def size(value):
+            match = re.fullmatch(r"\s*([+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(pt|px|in|cm|mm|pc)\s*", value or "", re.I)
+            if not match:
+                return None
+            factors = {"pt": Decimal(12700), "px": Decimal(9525), "in": Decimal(914400),
+                       "cm": Decimal(360000), "mm": Decimal(36000), "pc": Decimal(152400)}
+            try:
+                emu = int(Decimal(match.group(1)) * factors[match.group(2).lower()])
+            except (InvalidOperation, ValueError, OverflowError):
+                return None
+            return emu if 0 < emu < 127 * (2 ** 31) else None
+
+        def walk(parent, shape=None):
+            for child in parent:
+                checkpoint()
+                if child.tag.startswith("{%s}" % V) and child.tag.rsplit("}", 1)[-1] in ("shape", "rect", "roundrect", "oval"):
+                    yield from walk(child, child)
+                elif child.tag == "{%s}imagedata" % V:
+                    yield shape, child
+                elif child.tag != q("w:txbxContent"):
+                    yield from walk(child, shape)
+
+        for shape, image in walk(node):
+            rid = image.get(q("r:id"))
+            rel = self.rels(owner).get(rid)
+            if not rid or not rel or rel["external"] or not rel["type"].endswith("/image"):
+                self.unsupported("external_or_missing_vml_image", owner, relationship=rid)
+                continue
+            part = rel["target"]
+            if part not in self.names:
+                self.unsupported("missing_vml_image_part", owner, image_part=part)
+                continue
+            data = self.z.read(part)
+            style = {}
+            if shape is not None:
+                for decl in shape.get("style", "").split(";"):
+                    if ":" in decl:
+                        key, value = decl.split(":", 1)
+                        style[key.strip().lower()] = value.strip()
+            width, height = size(style.get("width")), size(style.get("height"))
+            if width is None or height is None:
+                try:
+                    from PIL import Image
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", Image.DecompressionBombWarning)
+                        with Image.open(BytesIO(data)) as bitmap:
+                            pxw, pxh = bitmap.size
+                    if pxw <= 0 or pxh <= 0:
+                        raise ValueError("invalid intrinsic dimensions")
+                    intrinsic_w, intrinsic_h = pxw * 9525, pxh * 9525
+                    if width and not height:
+                        height = max(1, round(width * pxh / pxw))
+                    elif height and not width:
+                        width = max(1, round(height * pxw / pxh))
+                    else:
+                        width, height = intrinsic_w, intrinsic_h
+                    if max(width, height) >= 127 * (2 ** 31):
+                        raise ValueError("intrinsic dimensions exceed HWPX bounds")
+                    self.unsupported("vml_preview_intrinsic_dimensions", owner, image_part=part)
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+                    self.unsupported("vml_preview_missing_dimensions", owner, image_part=part)
+                    continue
+            self.media[part] = data
+            items.append({"kind": "image", "part": part, "width": width, "height": height, "anchored": False})
+            self.unsupported("vml_preview_layout", owner, image_part=part, fallback="inline")
+            if any(image.get(attr) not in (None, "", "0", "0%", "0f") for attr in ("cropleft", "cropright", "croptop", "cropbottom")):
+                self.unsupported("vml_preview_crop", owner, image_part=part)
+
+    def object_text(self, node, owner, items):
+        """Flatten textbox paragraphs once, retaining visible text in reading order."""
+        def descendants(parent, target, stop):
+            for child in parent:
+                if child.tag == target:
+                    yield child
+                elif child.tag not in stop:
+                    yield from descendants(child, target, stop)
+
+        boxes = list(descendants(node, q("w:txbxContent"), {q("w:txbxContent")}))
+        for box in boxes:
+            paragraphs = list(descendants(box, q("w:p"), {q("w:txbxContent")}))
+            for index, para in enumerate(paragraphs):
+                if index:
+                    items.append({"kind": "br", "value": "textWrapping"})
+                for run in descendants(para, q("w:r"), {q("w:p"), q("w:txbxContent")}):
+                    for child in run:
+                        if child.tag == q("w:t"):
+                            items.append({"kind": "text", "text": child.text or ""})
+                        elif child.tag == q("w:tab"):
+                            items.append({"kind": "tab"})
+                        elif child.tag in (q("w:br"), q("w:cr")):
+                            items.append({"kind": "br", "value": "textWrapping"})
+        self.diagnostics.append({"kind": "degraded_word_feature" if boxes else "unsupported_word_object_skipped",
+                                 "feature": node.tag.rsplit("}", 1)[-1], "part": owner,
+                                 "textbox_text_preserved": bool(boxes)})
 
     def paragraph_children(self, parent, owner, base_rpr, result, field):
         for child in parent:
@@ -381,7 +566,7 @@ class _Reader:
                 if re.match(r"\s*PAGE(?:\s|$)", instr, re.I):
                     result["runs"].append({"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "page", "value": instr}]})
                 else:
-                    result["runs"].append({"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "unsupported", "value": "field", "instruction": instr}]})
+                    self.unsupported("field", owner, instruction=instr)
                     self.paragraph_children(child, owner, base_rpr, result, field)
             elif tag == q("w:sdt"):
                 checked = child.find(".//" + q("w14:checkbox") + "/" + q("w14:checked"))
@@ -402,19 +587,19 @@ class _Reader:
                                         replaced = True
                                         break
                     if not replaced:
-                        result["runs"].insert(start, {"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "unsupported", "value": "checkbox_display_not_identified"}]})
+                        self.unsupported("checkbox_display_not_identified", owner)
                 else:
                     content = child.find(q("w:sdtContent"))
                     if content is not None:
                         self.paragraph_children(content, owner, base_rpr, result, field)
             elif tag in (q("w:hyperlink"), q("w:smartTag"), q("w:ins"), q("w:customXml")):
                 if tag == q("w:hyperlink"):
-                    result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": "hyperlink", "relationship": child.get(q("r:id")), "anchor": val(child, "anchor")}]})
+                    self.unsupported("hyperlink", owner, relationship=child.get(q("r:id")), anchor=val(child, "anchor"))
                 self.paragraph_children(child, owner, base_rpr, result, field)
             elif tag in (q("w:commentRangeStart"), q("w:commentRangeEnd")):
-                result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": tag.rsplit("}", 1)[-1], "id": val(child, "id")}]})
+                self.unsupported(tag.rsplit("}", 1)[-1], owner, id=val(child, "id"))
             else:
-                result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": tag.rsplit("}", 1)[-1]}]})
+                self.unsupported(tag.rsplit("}", 1)[-1], owner)
 
     def run_item(self, node, owner, items, field):
         tag = node.tag
@@ -428,21 +613,24 @@ class _Reader:
                 f = field[-1]
                 f["separate"] = True
                 f["page"] = bool(re.match(r"\s*PAGE(?:\s|$)", f["instruction"], re.I))
-                items.append({"kind": "page", "value": f["instruction"]} if f["page"] else {"kind": "unsupported", "value": "field", "instruction": f["instruction"]})
+                if f["page"]:
+                    items.append({"kind": "page", "value": f["instruction"]})
+                else:
+                    self.unsupported("field", owner, instruction=f["instruction"])
             elif typ == "end" and field:
                 f = field.pop()
                 if not f["separate"]:
-                    items.append({"kind": "unsupported", "value": "field_without_result", "instruction": f["instruction"]})
+                    self.unsupported("field_without_result", owner, instruction=f["instruction"])
             else:
-                items.append({"kind": "unsupported", "value": "unmatched_field_" + str(typ)})
+                self.unsupported("unmatched_field_" + str(typ), owner)
             return
         if tag == q("w:instrText"):
             if field and not field[-1]["separate"]:
                 field[-1]["instruction"] += node.text or ""
             else:
-                items.append({"kind": "unsupported", "value": "orphan_field_instruction", "text": node.text or ""})
+                self.unsupported("orphan_field_instruction", owner)
             return
-        if field and (not field[-1]["separate"] or field[-1]["page"]):
+        if any(not f["separate"] or f["page"] for f in field):
             return
         if tag in (q("w:t"), q("w:delText")):
             items.append({"kind": "text", "text": node.text or ""})
@@ -455,6 +643,17 @@ class _Reader:
             items.append({"kind": "footnote" if tag == q("w:footnoteReference") else "endnote", "id": val(node, "id")})
         elif tag == q("w:drawing"):
             self.drawing(node, owner, items)
+        elif tag in (q("w:pict"), q("w:object")):
+            self.vml_previews(node, owner, items)
+            if tag == q("w:object"):
+                self.unsupported("ole_object_payload_skipped", owner)
+            self.object_text(node, owner, items)
+        elif tag == "{http://schemas.openxmlformats.org/markup-compatibility/2006}AlternateContent":
+            # Choice is a complete alternative; do not also emit the fallback.
+            branch = next(iter(node), None)
+            if branch is not None:
+                for child in branch:
+                    self.run_item(child, owner, items, field)
         elif tag == q("w:noBreakHyphen"):
             items.append({"kind": "text", "text": "‑"})
         elif tag == q("w:softHyphen"):
@@ -462,7 +661,7 @@ class _Reader:
         elif tag in (q("w:footnoteRef"), q("w:endnoteRef")):
             pass  # The note control supplies its own marker.
         else:
-            items.append({"kind": "unsupported", "value": tag.rsplit("}", 1)[-1]})
+            self.unsupported(tag.rsplit("}", 1)[-1], owner)
 
     def drawing(self, node, owner, items):
         holder = node.find(q("wp:inline"))
@@ -470,16 +669,16 @@ class _Reader:
         if holder is None:
             holder = node.find(q("wp:anchor"))
         if holder is None:
-            items.append({"kind": "unsupported", "value": "drawing"})
+            self.object_text(node, owner, items)
             return
         blips = holder.findall(".//" + q("a:blip"))
         if len(blips) != 1:
-            items.append({"kind": "unsupported", "value": "drawing_without_single_image"})
+            self.object_text(node, owner, items)
             return
         rid = blips[0].get(q("r:embed"))
         rel = self.rels(owner).get(rid)
         if not rel or rel["external"] or not rel["type"].endswith("/image"):
-            items.append({"kind": "unsupported", "value": "external_or_missing_image", "relationship": rid})
+            self.unsupported("external_or_missing_image", owner, relationship=rid)
             return
         path = rel["target"]
         if path not in self.names:
@@ -495,20 +694,22 @@ class _Reader:
         if anchored:
             item["anchor_element"] = deepcopy(holder)
         items.append(item)
+        if node.find(".//" + q("w:txbxContent")) is not None:
+            self.object_text(node, owner, items)
         crop = holder.find(".//" + q("a:srcRect"))
         if crop is not None and any(v not in ("0", "0%", "") for v in crop.attrib.values()):
-            items.append({"kind": "unsupported", "value": "cropped_image", "part": path})
+            self.unsupported("cropped_image", owner, image_part=path)
         fill_rect = holder.find(".//" + q("a:stretch") + "/" + q("a:fillRect"))
         if holder.find(".//" + q("a:tile")) is not None or (fill_rect is not None and any(v not in ("0", "0%", "") for v in fill_rect.attrib.values())):
-            items.append({"kind": "unsupported", "value": "image_fill_transform", "part": path})
+            self.unsupported("image_fill_transform", owner, image_part=path)
         for transform in holder.findall(".//" + q("a:xfrm")):
             if (transform.get("rot", "0") not in ("0", "") or
                 any(transform.get(k, "0").lower() not in ("0", "false", "off", "") for k in ("flipH", "flipV"))):
-                items.append({"kind": "unsupported", "value": "image_transform", "part": path})
+                self.unsupported("image_transform", owner, image_part=path)
                 break
         effects = holder.findall(".//" + q("a:effectLst")) + holder.findall(".//" + q("a:effectDag"))
         if any(child.tag != q("a:extLst") for child in blips[0]) or any(len(effect) or effect.attrib for effect in effects):
-            items.append({"kind": "unsupported", "value": "image_effect", "part": path})
+            self.unsupported("image_effect", owner, image_part=path)
 
     def table_style(self, direct, node, owner):
         """Resolve the unconditional table style before direct table properties."""
@@ -581,30 +782,51 @@ class _Reader:
         table_pr, row_pr, cell_pr, paragraph_pr, run_pr = self.table_style(node.find(q("w:tblPr")), node, owner)
         rows = []
         for row in node.findall(q("w:tr")):
-            allowed_row = {q("w:trPr"), q("w:tc"), q("w:bookmarkStart"), q("w:bookmarkEnd"), q("w:proofErr")}
+            allowed_row = {q("w:trPr"), q("w:tblPrEx"), q("w:tc"), q("w:bookmarkStart"), q("w:bookmarkEnd"), q("w:proofErr")}
             for child in row:
                 if child.tag not in allowed_row:
                     raise ValueError("unsupported table row structure %s in %s" % (child.tag, owner))
+            exceptions = row.findall(q("w:tblPrEx"))
+            if len(exceptions) > 1:
+                raise ValueError("duplicate table row property exceptions in " + owner)
+            exception = exceptions[0] if exceptions else None
+            ignored = sorted({item.tag.rsplit("}", 1)[-1] for item in exception
+                              if item.tag != q("w:tblCellMar")}) if exception is not None else []
+            if ignored:
+                self.diagnostics.append({"kind": "degraded_word_feature", "feature": "table_row_properties",
+                                         "part": owner, "properties": ignored,
+                                         "reason": "table row property exceptions were not applied"})
             cells = [{"tcPr": self.resolve_colors(_merge(cell_pr, cell.find(q("w:tcPr")))),
                       "blocks": self.blocks(cell, owner, paragraph_pr, run_pr)} for cell in row.findall(q("w:tc"))]
-            rows.append({"trPr": self.resolve_colors(_merge(row_pr, row.find(q("w:trPr")))), "cells": cells})
+            rows.append({"trPr": self.resolve_colors(_merge(row_pr, row.find(q("w:trPr")))),
+                         "tblPrEx": deepcopy(exception), "cells": cells})
+        resolved = resolve_pct_grid(widths, table_pr, rows)
+        if resolved is not None:
+            self.diagnostics.append({"kind": "degraded_table_geometry", "feature": "collapsed_grid_pct_widths",
+                                     "part": owner, "source_grid": list(widths), "resolved_grid": list(resolved),
+                                     "resolution": "column widths rebuilt from pct cell widths; table width kept"})
+            widths = resolved
         return {"kind": "tbl", "tblPr": self.resolve_colors(table_pr), "grid": widths, "rows": rows, "part": owner}
 
-    def blocks(self, parent, owner, table_ppr=None, table_rpr=None):
+    def blocks(self, parent, owner, table_ppr=None, table_rpr=None, field=None):
         out = []
+        own_field = field is None
+        field = [] if field is None else field
         for child in parent:
             if child.tag == q("w:p"):
-                out.append(self.paragraph(child, owner, table_ppr, table_rpr))
+                out.append(self.paragraph(child, owner, table_ppr, table_rpr, field))
             elif child.tag == q("w:tbl"):
                 out.append(self.table(child, owner))
             elif child.tag == q("w:sdt"):
                 content = child.find(q("w:sdtContent"))
                 if content is not None:
-                    out.extend(self.blocks(content, owner, table_ppr, table_rpr))
+                    out.extend(self.blocks(content, owner, table_ppr, table_rpr, field))
             elif child.tag in (q("w:customXml"), q("w:ins")):
-                out.extend(self.blocks(child, owner, table_ppr, table_rpr))
+                out.extend(self.blocks(child, owner, table_ppr, table_rpr, field))
             elif child.tag not in (q("w:sectPr"), q("w:tcPr"), q("w:tblPr"), q("w:tblGrid"), q("w:trPr")):
-                out.append({"kind": "unsupported", "value": child.tag.rsplit("}", 1)[-1], "part": owner})
+                self.unsupported(child.tag.rsplit("}", 1)[-1], owner)
+        if own_field and field:
+            self.unsupported("unclosed_field", owner)
         return out
 
     def notes(self, part, kind):
@@ -659,11 +881,12 @@ class _Reader:
             inherited_headers, inherited_footers = headers, footers
             blocks = []
 
+        field = []
         for child in body:
             if child.tag == q("w:sectPr"):
                 finish(child)
                 continue
-            blocks.extend(self.blocks(_container(child), main))
+            blocks.extend(self.blocks(_container(child), main, field=field))
             if child.tag == q("w:p"):
                 ppr = child.find(q("w:pPr"))
                 sect = ppr.find(q("w:sectPr")) if ppr is not None else None
@@ -671,6 +894,8 @@ class _Reader:
                     finish(sect)
         if blocks or not sections or (len(body) and body[-1].tag != q("w:sectPr")):
             finish(None)
+        if field:
+            self.unsupported("unclosed_field", main)
         footnotes = self.notes(self.by_type(main, "footnotes"), "footnote")
         endnotes = self.notes(self.by_type(main, "endnotes"), "endnote")
         custom = {name: self.z.read(name) for name in self.names if name.startswith("customXml/") and name.lower().endswith(".xml")}

@@ -17,7 +17,10 @@ BORDER = {"NONE":"nil","SOLID":"single","CONTINUOUS":"single","DASH":"dashed","D
           "SLIM_THICK":"thinThickSmallGap","THICK_SLIM":"thickThinSmallGap","WAVE":"wave","DOUBLE_WAVE":"doubleWave"}
 FORMAT = {"DIGIT":"decimal","LATIN_CAPITAL":"upperLetter","LATIN_SMALL":"lowerLetter",
           "ROMAN_CAPITAL":"upperRoman","ROMAN_SMALL":"lowerRoman","CIRCLED_DIGIT":"decimalEnclosedCircle",
-          "HANGUL_SYLLABLE":"ganada","HANGUL_JAMO":"chosung","HANGUL_PHONETIC":"koreanCounting"}
+          "HANGUL_SYLLABLE":"ganada","HANGUL_JAMO":"chosung","HANGUL_PHONETIC":"koreanCounting",
+          "HANJA_DIGIT":"ideographTraditional",
+          # Word's numbering enumeration has no circled Latin equivalent.
+          "CIRCLED_LATIN_SMALL":"lowerLetter","CIRCLED_LATIN_CAPITAL":"upperLetter"}
 
 
 def tab_stops(definition):
@@ -215,12 +218,14 @@ class Styles:
             lvl=w(root,"lvl",ilvl=i)
             w(lvl,"start",val=max(1,num(h,"start",1)))
             bullet=kind=="BULLET"
-            label=attr(definition,"char","•") if bullet else (h.text if h is not None else "") or f"^{j}."
+            # An absent level needs a fallback; an explicitly empty head suppresses the marker.
+            hidden=not bullet and h is not None and not h.text
+            label=attr(definition,"char","•") if bullet else (h.text or "") if h is not None else f"^{j}."
             translated=clean_glyph(label,hwpx_pua_font(self.maps["charPr"].get(attr(h,"charPrIDRef")),self.faces))
             glyph_translated=translated!=label
             label=re.sub(r"\^(\d+)",lambda m:"%"+str((int(m[1])-1)%9+1),translated)
-            w(lvl,"numFmt",val="bullet" if bullet else FORMAT.get(attr(h,"numFormat"),"decimal"))
-            w(lvl,"suff",val="tab");w(lvl,"lvlText",val=label)
+            w(lvl,"numFmt",val="bullet" if bullet else "none" if hidden else FORMAT.get(attr(h,"numFormat"),"decimal"))
+            w(lvl,"suff",val="nothing" if hidden else "tab");w(lvl,"lvlText",val=label)
             if picture_id is not None:w(lvl,"lvlPicBulletId",val=picture_id)
             w(lvl,"lvlJc",val=attr(h,"align","LEFT").lower() if attr(h,"align","LEFT") in ("CENTER","RIGHT","LEFT") else "left")
             props=w(lvl,"pPr");w(props,"ind",left=0)
@@ -262,7 +267,7 @@ class Styles:
         source=self.maps["bullet" if kind=="BULLET" else "numbering"].get(attr(h,"idRef"))
         head=None if source is None else source.find("{*}paraHead[@level='%d']"%(num(h,"level")+1))
         if kind=="BULLET" and source is not None:head=first(source,"paraHead")
-        label=attr(source,"char","•") if kind=="BULLET" else (head.text if head is not None else "") or "1."
+        label=attr(source,"char","•") if kind=="BULLET" else (head.text or "") if head is not None else "1."
         ind=first(props,"ind")
         hang=int(ind.get(q("w:hanging"),0))
         self.apply_head(props,head,label,(int(ind.get(q("w:left"),0))-hang)/20,
@@ -291,7 +296,7 @@ class Styles:
             definition=self.maps["bullet" if kind=="BULLET" else "numbering"].get(ref)
             head=None if definition is None else definition.find("{*}paraHead[@level='%d']"%(level+1))
             reason=("missing_bullet" if kind=="BULLET" and definition is None else
-                    "empty_number_template" if kind!="BULLET" and (head is None or not head.text) else None)
+                    "empty_number_template" if kind!="BULLET" and head is None else None)
             heading=(kind,reason)
             n=w(props,"numPr");w(n,"ilvl",val=level%9);w(n,"numId",val=self.number(kind,ref,level))
         self.borders(props,attr(ch.get("border"),"borderFillIDRef"),"pBdr")
