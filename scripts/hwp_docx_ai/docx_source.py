@@ -1,0 +1,693 @@
+"""Read a DOCX OPC package into the structured input used by the HWPX writer.
+
+The reader never follows external relationships.  XML elements in the returned
+IR are detached copies, so consumers may safely modify them after the ZIP closes.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import colorsys
+import posixpath
+import re
+from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree as ET
+from zipfile import ZipFile
+from lxml import etree as LET
+
+if __package__:
+    from .resource_guard import guarded_conversion, current_budget, checkpoint
+else:
+    from resource_guard import guarded_conversion, current_budget, checkpoint
+
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+NS = {"w": W, "r": R, "a": A, "wp": WP, "w14": W14}
+
+
+def q(name):
+    prefix, local = name.split(":", 1)
+    return "{%s}%s" % (NS[prefix], local)
+
+
+def val(element, name="val", default=None):
+    return element.get(q("w:" + name), default) if element is not None else default
+
+
+def _on(element):
+    return val(element, default="1").lower() not in ("0", "false", "off", "no")
+
+
+_TOGGLE = {q("w:" + n) for n in ("b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "vanish", "specVanish")}
+
+
+def _merge(base, overlay, *, style_toggle=False):
+    """Merge property children and their attributes, without sharing nodes."""
+    if overlay is None:
+        return deepcopy(base) if base is not None else None
+    out = deepcopy(base) if base is not None else ET.Element(overlay.tag)
+    # A new explicit color/font is an override, not a partial update of an
+    # inherited theme choice; otherwise inherited theme attributes win later.
+    color_value = "val" if overlay.tag == q("w:color") else "color"
+    for explicit, themed, extras in ((color_value, "themeColor", ("themeTint", "themeShade")),
+                                     ("fill", "themeFill", ("themeFillTint", "themeFillShade"))):
+        if q("w:" + explicit) in overlay.attrib or q("w:" + themed) in overlay.attrib:
+            for attr in (explicit, themed, *extras):
+                out.attrib.pop(q("w:" + attr), None)
+    if overlay.tag == q("w:rFonts"):
+        for explicit, theme in (("ascii", "asciiTheme"), ("hAnsi", "hAnsiTheme"),
+                                ("eastAsia", "eastAsiaTheme"), ("cs", "cstheme")):
+            if q("w:" + explicit) in overlay.attrib or q("w:" + theme) in overlay.attrib:
+                out.attrib.pop(q("w:" + explicit), None)
+                out.attrib.pop(q("w:" + theme), None)
+    out.attrib.update(overlay.attrib)
+    for child in overlay:
+        prev = out.find(child.tag)
+        if style_toggle and child.tag in _TOGGLE:
+            if not _on(child):
+                continue
+            state = not _on(prev) if prev is not None else True
+            replacement = deepcopy(child)
+            replacement.set(q("w:val"), "1" if state else "0")
+        elif prev is not None and (len(child) or child.attrib) and child.tag not in _TOGGLE:
+            replacement = _merge(prev, child)
+        else:
+            replacement = deepcopy(child)
+        if prev is not None:
+            index = list(out).index(prev)
+            out.remove(prev)
+            out.insert(index, replacement)
+        else:
+            out.append(replacement)
+    return out
+
+
+def _rel_path(owner):
+    if not owner:
+        return "_rels/.rels"
+    directory, name = posixpath.split(owner)
+    return posixpath.join(directory, "_rels", name + ".rels")
+
+
+def _target(owner, target):
+    parts = urlsplit(target)
+    if parts.scheme or parts.netloc or parts.query or parts.fragment or "\\" in target:
+        raise ValueError("invalid internal OPC relationship target: " + target)
+    raw = unquote(parts.path)
+    if "\\" in raw or "\x00" in raw:
+        raise ValueError("invalid OPC target: " + target)
+    name = posixpath.normpath(raw.lstrip("/") if raw.startswith("/") else posixpath.join(posixpath.dirname(owner), raw))
+    if name in ("", ".", "..") or name.startswith("../"):
+        raise ValueError("OPC target escapes package: " + target)
+    return name
+
+
+class _Reader:
+    def __init__(self, archive):
+        self.z = archive
+        self.names = set(archive.namelist())
+        if len(self.names) != len(archive.namelist()):
+            raise ValueError("duplicate ZIP entry names")
+        self._rels = {}
+        self._styles = {}
+        self._style_cache = {}
+        self._defaults = {"pPr": None, "rPr": None}
+        self.numbering = {}
+        self.stories = {}
+        self.media = {}
+        self.diagnostics = []
+        self.theme_fonts = {}
+        self.theme_colors = {}
+        self.color_mapping = {}
+        self.even_and_odd_headers = False
+
+    def xml(self, part):
+        checkpoint()
+        if part not in self.names:
+            raise ValueError("missing OPC part: " + part)
+        data = self.z.read(part)
+        # Parse safely before passing through ElementTree, including UTF-16 XML.
+        try:
+            parser = LET.XMLParser(resolve_entities=False, no_network=True, load_dtd=False)
+            safe = LET.fromstring(data, parser)
+            if safe.getroottree().docinfo.doctype:
+                raise ValueError("DTD declarations are not supported: " + part)
+            return ET.fromstring(LET.tostring(safe, encoding="utf-8"))
+        except (LET.XMLSyntaxError, ET.ParseError) as exc:
+            raise ValueError("invalid XML in %s: %s" % (part, exc)) from exc
+
+    def rels(self, owner):
+        if owner in self._rels:
+            return self._rels[owner]
+        result = {}
+        part = _rel_path(owner)
+        if part in self.names:
+            root = self.xml(part)
+            for rel in root.findall("{%s}Relationship" % PKG):
+                rid, typ, target = rel.get("Id"), rel.get("Type", ""), rel.get("Target")
+                if not rid or not target or rid in result:
+                    raise ValueError("invalid or duplicate relationship in " + part)
+                external = rel.get("TargetMode", "Internal").lower() == "external"
+                result[rid] = {"type": typ, "target": target if external else _target(owner, target), "external": external}
+        self._rels[owner] = result
+        return result
+
+    def by_type(self, owner, suffix):
+        found = [r for r in self.rels(owner).values() if r["type"].endswith("/" + suffix)]
+        if len(found) > 1:
+            raise ValueError("multiple %s relationships in %s" % (suffix, owner))
+        if not found:
+            return None
+        if found[0]["external"]:
+            raise ValueError("external %s relationship in %s" % (suffix, owner))
+        return found[0]["target"]
+
+    def load_styles(self, part):
+        if not part:
+            return
+        root = self.xml(part)
+        defaults = root.find(q("w:docDefaults"))
+        if defaults is not None:
+            for key in ("pPr", "rPr"):
+                self._defaults[key] = deepcopy(defaults.find(q("w:" + key + "Default") + "/" + q("w:" + key)))
+        for style in root.findall(q("w:style")):
+            sid = val(style, "styleId")
+            if sid:
+                if sid in self._styles:
+                    raise ValueError("duplicate style ID: " + sid)
+                self._styles[sid] = style
+        # Check cycles even for styles not referenced by visible text.
+        for sid in self._styles:
+            self.style_chain(sid)
+
+    def style_chain(self, sid, visiting=None):
+        if sid in self._style_cache:
+            return self._style_cache[sid]
+        if sid not in self._styles:
+            return []
+        visiting = set() if visiting is None else visiting
+        if sid in visiting:
+            raise ValueError("style inheritance cycle: " + sid)
+        visiting.add(sid)
+        node = self._styles[sid]
+        parent = val(node.find(q("w:basedOn")))
+        chain = (self.style_chain(parent, visiting) if parent else []) + [node]
+        visiting.remove(sid)
+        self._style_cache[sid] = chain
+        return chain
+
+    def default_style(self, kind):
+        for sid, node in self._styles.items():
+            if val(node, "type") == kind and val(node, "default", "0") in ("1", "true", "on"):
+                return sid
+        return None
+
+    def styled(self, kind, sid, base=None):
+        out = deepcopy(base if base is not None else self._defaults[kind])
+        for node in self.style_chain(sid):
+            out = _merge(out, node.find(q("w:" + kind)), style_toggle=(kind == "rPr"))
+        return out
+
+    def load_theme(self, part):
+        if not part:
+            return
+        root = self.xml(part)
+        scheme = root.find(".//{%s}clrScheme" % A)
+        if scheme is not None:
+            for entry in scheme:
+                color = next(iter(entry), None)
+                if color is not None:
+                    value = color.get("lastClr") if color.tag == "{%s}sysClr" % A else color.get("val") if color.tag == "{%s}srgbClr" % A else None
+                    if value and re.fullmatch(r"[0-9A-Fa-f]{6}", value) and not len(color):
+                        self.theme_colors[entry.tag.rsplit("}", 1)[-1]] = value.upper()
+        for family in ("major", "minor"):
+            font = root.find(".//{%s}%sFont" % (A, family))
+            if font is None:
+                continue
+            for name, child in (("HAnsi", "latin"), ("EastAsia", "ea"), ("Bidi", "cs")):
+                elem = font.find("{%s}%s" % (A, child))
+                if elem is not None and elem.get("typeface"):
+                    self.theme_fonts[family + name] = elem.get("typeface")
+                    if name == "HAnsi":
+                        self.theme_fonts[family + "Ascii"] = elem.get("typeface")
+
+    def load_settings(self, part):
+        if part:
+            settings = self.xml(part)
+            even = settings.find(q("w:evenAndOddHeaders"))
+            self.even_and_odd_headers = even is not None and str(val(even, "val", "1")).lower() not in ("0", "false", "off", "no")
+            mapping = settings.find(q("w:clrSchemeMapping"))
+            if mapping is not None:
+                self.color_mapping = {key.rsplit("}", 1)[-1]: value for key, value in mapping.attrib.items()}
+
+    def _theme_color(self, name, tint, shade):
+        aliases = {"dark1": "dk1", "dark2": "dk2", "light1": "lt1", "light2": "lt2",
+                   "hyperlink": "hlink", "followedHyperlink": "folHlink"}
+        mapping_names = {"background1": "bg1", "background2": "bg2", "text1": "t1", "text2": "t2"}
+        defaults = {"background1": "light1", "background2": "light2", "text1": "dark1", "text2": "dark2"}
+        mapped = self.color_mapping.get(mapping_names.get(name, name), defaults.get(name, name))
+        color = self.theme_colors.get(aliases.get(mapped, mapped))
+        if color is None:
+            return None
+        # Word uses the tint when both attributes are present (MS-OI29500).
+        modifier = tint if tint is not None else shade
+        if modifier is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{2}", modifier):
+                return None
+            rgb = [int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            hue, luminance, saturation = colorsys.rgb_to_hls(*rgb)
+            factor = int(modifier, 16) / 255
+            luminance = luminance * factor + (1 - factor if tint is not None else 0)
+            color = "".join("%02X" % int(channel * 255 + 0.5) for channel in colorsys.hls_to_rgb(hue, luminance, saturation))
+        return color
+
+    def resolve_colors(self, properties):
+        if properties is None:
+            return None
+        for node in properties.iter():
+            # Run color uses w:val; border and underline color use w:color.
+            target = "val" if node.tag == q("w:color") else "color"
+            for attr, dest, tint, shade in (("themeColor", target, "themeTint", "themeShade"),
+                                             ("themeFill", "fill", "themeFillTint", "themeFillShade")):
+                name = val(node, attr)
+                if name is None:
+                    continue
+                color = self._theme_color(name, val(node, tint), val(node, shade))
+                if color is not None:
+                    node.set(q("w:" + dest), color)
+                else:
+                    # Preserve cached explicit values, but report that they could
+                    # not be independently resolved from this document's theme.
+                    detail = {"kind": "unresolved_theme_color", "theme": name, "tint": val(node, tint), "shade": val(node, shade)}
+                    if detail not in self.diagnostics:
+                        self.diagnostics.append(detail)
+        return properties
+
+    def resolve_theme(self, rpr):
+        if rpr is not None:
+            fonts = rpr.find(q("w:rFonts"))
+            if fonts is not None:
+                for target, source in (("ascii", "asciiTheme"), ("hAnsi", "hAnsiTheme"), ("eastAsia", "eastAsiaTheme"), ("cs", "cstheme")):
+                    theme = val(fonts, source)
+                    if theme in self.theme_fonts:
+                        fonts.set(q("w:" + target), self.theme_fonts[theme])
+        return self.resolve_colors(rpr)
+
+    def load_numbering(self, part):
+        if not part:
+            return
+        root = self.xml(part)
+        abstracts = {}
+        for abstract in root.findall(q("w:abstractNum")):
+            aid = val(abstract, "abstractNumId")
+            abstracts[aid] = {int(val(lvl, "ilvl", "0")): deepcopy(lvl) for lvl in abstract.findall(q("w:lvl"))}
+        for num in root.findall(q("w:num")):
+            nid = val(num, "numId")
+            aid = val(num.find(q("w:abstractNumId")))
+            levels = deepcopy(abstracts.get(aid, {}))
+            for override in num.findall(q("w:lvlOverride")):
+                index = int(val(override, "ilvl", "0"))
+                replacement = override.find(q("w:lvl"))
+                if replacement is not None:
+                    levels[index] = deepcopy(replacement)
+                start = override.find(q("w:startOverride"))
+                if start is not None:
+                    lvl = levels.setdefault(index, ET.Element(q("w:lvl"), {q("w:ilvl"): str(index)}))
+                    old = lvl.find(q("w:start"))
+                    if old is not None:
+                        lvl.remove(old)
+                    ET.SubElement(lvl, q("w:start"), {q("w:val"): val(start, default="1")})
+            if nid is not None:
+                self.numbering[nid] = {index: self.flatten_level(lvl) for index, lvl in levels.items()}
+
+    @staticmethod
+    def flatten_level(lvl):
+        result = {"ilvl": int(val(lvl, "ilvl", "0")), "element": deepcopy(lvl)}
+        for child in lvl:
+            local = child.tag.rsplit("}", 1)[-1]
+            result[local] = deepcopy(child) if local in ("pPr", "rPr") else val(child, default="")
+        return result
+
+    def paragraph(self, element, owner, table_ppr=None, table_rpr=None):
+        direct = element.find(q("w:pPr"))
+        sid = val(direct.find(q("w:pStyle"))) if direct is not None else None
+        sid = sid or self.default_style("paragraph")
+        ppr = self.styled("pPr", sid, table_ppr)
+        ppr = _merge(ppr, direct)
+        # Number level formatting has lower priority than direct formatting.
+        numpr = ppr.find(q("w:numPr")) if ppr is not None else None
+        nid = val(numpr.find(q("w:numId"))) if numpr is not None else None
+        ilvl = val(numpr.find(q("w:ilvl")), default="0") if numpr is not None else "0"
+        try:
+            level = self.numbering.get(nid, {}).get(int(ilvl), {})
+        except ValueError:
+            level = {}
+        if level.get("pPr") is not None:
+            ppr = _merge(self.styled("pPr", sid, table_ppr), level["pPr"])
+            ppr = _merge(ppr, direct)
+        paragraph_rpr = self.styled("rPr", sid, table_rpr)
+        # Level rPr formats the numbering glyph, and pPr/rPr the paragraph mark;
+        # neither applies to the paragraph's text runs.
+        result = {"kind": "p", "pPr": self.resolve_colors(ppr), "runs": [], "bookmarks": [], "part": owner}
+        field = []
+        self.paragraph_children(element, owner, paragraph_rpr, result, field)
+        if field:
+            result["runs"].append({"rPr": self.resolve_theme(paragraph_rpr), "items": [{"kind": "unsupported", "value": "unclosed_field"}]})
+        return result
+
+    def paragraph_children(self, parent, owner, base_rpr, result, field):
+        for child in parent:
+            checkpoint()
+            tag = child.tag
+            if tag in (q("w:pPr"), q("w:proofErr"), q("w:permStart"), q("w:permEnd")):
+                continue
+            if tag in (q("w:bookmarkStart"), q("w:bookmarkEnd")):
+                result["bookmarks"].append({"kind": "start" if tag == q("w:bookmarkStart") else "end", "id": val(child, "id"), "name": val(child, "name")})
+            elif tag == q("w:r"):
+                direct = child.find(q("w:rPr"))
+                rid = val(direct.find(q("w:rStyle"))) if direct is not None else None
+                rpr = self.styled("rPr", rid, base_rpr) if rid else deepcopy(base_rpr)
+                rpr = self.resolve_theme(_merge(rpr, direct))
+                items = []
+                for node in child:
+                    self.run_item(node, owner, items, field)
+                if items:
+                    result["runs"].append({"rPr": rpr, "items": items})
+            elif tag == q("w:fldSimple"):
+                instr = val(child, "instr", "")
+                if re.match(r"\s*PAGE(?:\s|$)", instr, re.I):
+                    result["runs"].append({"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "page", "value": instr}]})
+                else:
+                    result["runs"].append({"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "unsupported", "value": "field", "instruction": instr}]})
+                    self.paragraph_children(child, owner, base_rpr, result, field)
+            elif tag == q("w:sdt"):
+                checked = child.find(".//" + q("w14:checkbox") + "/" + q("w14:checked"))
+                if checked is not None:
+                    state = checked.get(q("w14:val"), "0").lower() not in ("0", "false", "off")
+                    content = child.find(q("w:sdtContent"))
+                    start = len(result["runs"])
+                    if content is not None:
+                        self.paragraph_children(content, owner, base_rpr, result, field)
+                    replaced = False
+                    for run in result["runs"][start:]:
+                        for item in run["items"]:
+                            if item.get("kind") == "text" and not replaced:
+                                text = item.get("text", "")
+                                for index, char in enumerate(text):
+                                    if char in "☐☑☒\uf0fe\uf0a8":
+                                        item["text"] = text[:index] + ("☑" if state else "☐") + text[index + 1:]
+                                        replaced = True
+                                        break
+                    if not replaced:
+                        result["runs"].insert(start, {"rPr": self.resolve_theme(deepcopy(base_rpr)), "items": [{"kind": "unsupported", "value": "checkbox_display_not_identified"}]})
+                else:
+                    content = child.find(q("w:sdtContent"))
+                    if content is not None:
+                        self.paragraph_children(content, owner, base_rpr, result, field)
+            elif tag in (q("w:hyperlink"), q("w:smartTag"), q("w:ins"), q("w:customXml")):
+                if tag == q("w:hyperlink"):
+                    result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": "hyperlink", "relationship": child.get(q("r:id")), "anchor": val(child, "anchor")}]})
+                self.paragraph_children(child, owner, base_rpr, result, field)
+            elif tag in (q("w:commentRangeStart"), q("w:commentRangeEnd")):
+                result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": tag.rsplit("}", 1)[-1], "id": val(child, "id")}]})
+            else:
+                result["runs"].append({"rPr": None, "items": [{"kind": "unsupported", "value": tag.rsplit("}", 1)[-1]}]})
+
+    def run_item(self, node, owner, items, field):
+        tag = node.tag
+        if tag == q("w:rPr"):
+            return
+        if tag == q("w:fldChar"):
+            typ = val(node, "fldCharType")
+            if typ == "begin":
+                field.append({"instruction": "", "separate": False, "page": False})
+            elif typ == "separate" and field:
+                f = field[-1]
+                f["separate"] = True
+                f["page"] = bool(re.match(r"\s*PAGE(?:\s|$)", f["instruction"], re.I))
+                items.append({"kind": "page", "value": f["instruction"]} if f["page"] else {"kind": "unsupported", "value": "field", "instruction": f["instruction"]})
+            elif typ == "end" and field:
+                f = field.pop()
+                if not f["separate"]:
+                    items.append({"kind": "unsupported", "value": "field_without_result", "instruction": f["instruction"]})
+            else:
+                items.append({"kind": "unsupported", "value": "unmatched_field_" + str(typ)})
+            return
+        if tag == q("w:instrText"):
+            if field and not field[-1]["separate"]:
+                field[-1]["instruction"] += node.text or ""
+            else:
+                items.append({"kind": "unsupported", "value": "orphan_field_instruction", "text": node.text or ""})
+            return
+        if field and (not field[-1]["separate"] or field[-1]["page"]):
+            return
+        if tag in (q("w:t"), q("w:delText")):
+            items.append({"kind": "text", "text": node.text or ""})
+        elif tag == q("w:tab"):
+            items.append({"kind": "tab"})
+        elif tag in (q("w:br"), q("w:cr")):
+            typ = val(node, "type", "textWrapping")
+            items.append({"kind": "br", "value": typ})
+        elif tag in (q("w:footnoteReference"), q("w:endnoteReference")):
+            items.append({"kind": "footnote" if tag == q("w:footnoteReference") else "endnote", "id": val(node, "id")})
+        elif tag == q("w:drawing"):
+            self.drawing(node, owner, items)
+        elif tag == q("w:noBreakHyphen"):
+            items.append({"kind": "text", "text": "‑"})
+        elif tag == q("w:softHyphen"):
+            items.append({"kind": "text", "text": "\u00ad"})
+        elif tag in (q("w:footnoteRef"), q("w:endnoteRef")):
+            pass  # The note control supplies its own marker.
+        else:
+            items.append({"kind": "unsupported", "value": tag.rsplit("}", 1)[-1]})
+
+    def drawing(self, node, owner, items):
+        holder = node.find(q("wp:inline"))
+        anchored = holder is None
+        if holder is None:
+            holder = node.find(q("wp:anchor"))
+        if holder is None:
+            items.append({"kind": "unsupported", "value": "drawing"})
+            return
+        blips = holder.findall(".//" + q("a:blip"))
+        if len(blips) != 1:
+            items.append({"kind": "unsupported", "value": "drawing_without_single_image"})
+            return
+        rid = blips[0].get(q("r:embed"))
+        rel = self.rels(owner).get(rid)
+        if not rel or rel["external"] or not rel["type"].endswith("/image"):
+            items.append({"kind": "unsupported", "value": "external_or_missing_image", "relationship": rid})
+            return
+        path = rel["target"]
+        if path not in self.names:
+            raise ValueError("missing image part: " + path)
+        self.media[path] = self.z.read(path)
+        extent = holder.find(q("wp:extent"))
+        try:
+            width = int(extent.get("cx", "0")) if extent is not None else 0
+            height = int(extent.get("cy", "0")) if extent is not None else 0
+        except ValueError as exc:
+            raise ValueError("invalid image extent in " + owner) from exc
+        item = {"kind": "image", "part": path, "width": width, "height": height, "anchored": anchored}
+        if anchored:
+            item["anchor_element"] = deepcopy(holder)
+        items.append(item)
+        crop = holder.find(".//" + q("a:srcRect"))
+        if crop is not None and any(v not in ("0", "0%", "") for v in crop.attrib.values()):
+            items.append({"kind": "unsupported", "value": "cropped_image", "part": path})
+        fill_rect = holder.find(".//" + q("a:stretch") + "/" + q("a:fillRect"))
+        if holder.find(".//" + q("a:tile")) is not None or (fill_rect is not None and any(v not in ("0", "0%", "") for v in fill_rect.attrib.values())):
+            items.append({"kind": "unsupported", "value": "image_fill_transform", "part": path})
+        for transform in holder.findall(".//" + q("a:xfrm")):
+            if (transform.get("rot", "0") not in ("0", "") or
+                any(transform.get(k, "0").lower() not in ("0", "false", "off", "") for k in ("flipH", "flipV"))):
+                items.append({"kind": "unsupported", "value": "image_transform", "part": path})
+                break
+        effects = holder.findall(".//" + q("a:effectLst")) + holder.findall(".//" + q("a:effectDag"))
+        if any(child.tag != q("a:extLst") for child in blips[0]) or any(len(effect) or effect.attrib for effect in effects):
+            items.append({"kind": "unsupported", "value": "image_effect", "part": path})
+
+    def table_style(self, direct, node, owner):
+        """Resolve the unconditional table style before direct table properties."""
+        reference = direct.find(q("w:tblStyle")) if direct is not None else None
+        sid = val(reference) if reference is not None else self.default_style("table")
+        chain = self.style_chain(sid) if sid else []
+        if sid and (sid not in self._styles or val(self._styles[sid], "type") != "table"):
+            self.diagnostics.append({"kind": "unresolved_table_style", "style": sid, "part": owner})
+            chain = []
+        table_pr, row_pr, cell_pr = None, None, None
+        paragraph_pr, run_pr = deepcopy(self._defaults["pPr"]), deepcopy(self._defaults["rPr"])
+        conditionals = []
+        for style in chain:
+            table_pr = _merge(table_pr, style.find(q("w:tblPr")))
+            row_pr = _merge(row_pr, style.find(q("w:trPr")))
+            cell_pr = _merge(cell_pr, style.find(q("w:tcPr")))
+            paragraph_pr = _merge(paragraph_pr, style.find(q("w:pPr")))
+            # Word table style toggles reset their state, rather than toggling.
+            run_pr = _merge(run_pr, style.find(q("w:rPr")))
+            conditionals.extend(style.findall(q("w:tblStylePr")))
+        table_pr = _merge(table_pr, direct)
+        if conditionals:
+            look = table_pr.find(q("w:tblLook")) if table_pr is not None else None
+            try:
+                mask = int(val(look, default="04A0"), 16) if look is not None else 0x04A0
+            except ValueError:
+                mask = 0x04A0
+                self.diagnostics.append({"kind": "invalid_table_style_look", "style": sid, "part": owner})
+            def flag(name, bit):
+                explicit = val(look, name) if look is not None else None
+                return explicit.lower() not in ("0", "false", "off", "no") if explicit is not None else bool(mask & bit)
+            first_row, last_row = flag("firstRow", 0x20), flag("lastRow", 0x40)
+            first_col, last_col = flag("firstColumn", 0x80), flag("lastColumn", 0x100)
+            hband, vband = not flag("noHBand", 0x200), not flag("noVBand", 0x400)
+            enabled = {"firstRow": first_row, "lastRow": last_row,
+                       "firstCol": first_col, "lastCol": last_col,
+                       "band1Horz": hband, "band2Horz": hband,
+                       "band1Vert": vband, "band2Vert": vband,
+                       # Corner orientation depends on table direction and Word
+                       # compatibility rules; report conservatively if any corner
+                       # could be enabled rather than omit a relevant condition.
+                       "nwCell": (first_row or last_row) and (first_col or last_col),
+                       "neCell": (first_row or last_row) and (first_col or last_col),
+                       "swCell": (first_row or last_row) and (first_col or last_col),
+                       "seCell": (first_row or last_row) and (first_col or last_col),
+                       "wholeTable": True}
+            # cnfStyle may override region detection; avoid claiming inactive.
+            overrides = any(e.tag == q("w:cnfStyle") for e in node.iter())
+            ignored = sorted({val(c, "type", "unknown") for c in conditionals
+                              if len(c) and (overrides or enabled.get(val(c, "type"), True))})
+            if ignored:
+                self.diagnostics.append({"kind": "unsupported_conditional_table_style", "style": sid,
+                                         "part": owner, "conditions": ignored,
+                                         "reason": "conditional table formatting was not applied"})
+        return table_pr, row_pr, cell_pr, paragraph_pr, run_pr
+
+    def table(self, node, owner):
+        allowed_table = {q("w:tblPr"), q("w:tblGrid"), q("w:tr"), q("w:bookmarkStart"), q("w:bookmarkEnd"), q("w:proofErr")}
+        for child in node:
+            if child.tag not in allowed_table:
+                raise ValueError("unsupported table structure %s in %s" % (child.tag, owner))
+        grid = node.find(q("w:tblGrid"))
+        widths = []
+        if grid is not None:
+            for col in grid.findall(q("w:gridCol")):
+                try:
+                    widths.append(int(val(col, "w", "0")))
+                except ValueError as exc:
+                    raise ValueError("invalid table grid width in " + owner) from exc
+        table_pr, row_pr, cell_pr, paragraph_pr, run_pr = self.table_style(node.find(q("w:tblPr")), node, owner)
+        rows = []
+        for row in node.findall(q("w:tr")):
+            allowed_row = {q("w:trPr"), q("w:tc"), q("w:bookmarkStart"), q("w:bookmarkEnd"), q("w:proofErr")}
+            for child in row:
+                if child.tag not in allowed_row:
+                    raise ValueError("unsupported table row structure %s in %s" % (child.tag, owner))
+            cells = [{"tcPr": self.resolve_colors(_merge(cell_pr, cell.find(q("w:tcPr")))),
+                      "blocks": self.blocks(cell, owner, paragraph_pr, run_pr)} for cell in row.findall(q("w:tc"))]
+            rows.append({"trPr": self.resolve_colors(_merge(row_pr, row.find(q("w:trPr")))), "cells": cells})
+        return {"kind": "tbl", "tblPr": self.resolve_colors(table_pr), "grid": widths, "rows": rows, "part": owner}
+
+    def blocks(self, parent, owner, table_ppr=None, table_rpr=None):
+        out = []
+        for child in parent:
+            if child.tag == q("w:p"):
+                out.append(self.paragraph(child, owner, table_ppr, table_rpr))
+            elif child.tag == q("w:tbl"):
+                out.append(self.table(child, owner))
+            elif child.tag == q("w:sdt"):
+                content = child.find(q("w:sdtContent"))
+                if content is not None:
+                    out.extend(self.blocks(content, owner, table_ppr, table_rpr))
+            elif child.tag in (q("w:customXml"), q("w:ins")):
+                out.extend(self.blocks(child, owner, table_ppr, table_rpr))
+            elif child.tag not in (q("w:sectPr"), q("w:tcPr"), q("w:tblPr"), q("w:tblGrid"), q("w:trPr")):
+                out.append({"kind": "unsupported", "value": child.tag.rsplit("}", 1)[-1], "part": owner})
+        return out
+
+    def notes(self, part, kind):
+        result = {}
+        if part:
+            root = self.xml(part)
+            for note in root.findall(q("w:" + kind)):
+                nid = val(note, "id")
+                if nid is not None and val(note, "type", "normal") == "normal":
+                    result[nid] = self.blocks(note, part)
+        return result
+
+    def read(self):
+        main = self.by_type("", "officeDocument")
+        if not main:
+            raise ValueError("OPC package has no officeDocument relationship")
+        root = self.xml(main)
+        if root.tag != q("w:document"):
+            raise ValueError("unsupported main document namespace or root")
+        body = root.find(q("w:body"))
+        if body is None:
+            raise ValueError("DOCX document has no body")
+        self.load_styles(self.by_type(main, "styles"))
+        self.load_theme(self.by_type(main, "theme"))
+        self.load_settings(self.by_type(main, "settings"))
+        self.load_numbering(self.by_type(main, "numbering"))
+        sections, blocks = [], []
+        inherited_headers, inherited_footers = {}, {}
+
+        def finish(sect):
+            nonlocal blocks, inherited_headers, inherited_footers
+            headers, footers = dict(inherited_headers), dict(inherited_footers)
+            if sect is not None:
+                for name, mapping in (("headerReference", headers), ("footerReference", footers)):
+                    seen = set()
+                    for ref in sect.findall(q("w:" + name)):
+                        typ = val(ref, "type", "default")
+                        if typ not in ("default", "even", "first") or typ in seen:
+                            raise ValueError("invalid or duplicate %s type: %s" % (name, typ))
+                        seen.add(typ)
+                        rid = ref.get(q("r:id"))
+                        rel = self.rels(main).get(rid)
+                        expected = "header" if name == "headerReference" else "footer"
+                        if not rel or rel["external"] or not rel["type"].endswith("/" + expected):
+                            raise ValueError("invalid %s relationship: %s" % (name, rid))
+                        part = rel["target"]
+                        mapping[typ] = part
+                        if part not in self.stories:
+                            self.stories[part] = self.blocks(self.xml(part), part)
+            sections.append({"blocks": blocks, "sectPr": deepcopy(sect), "headers": headers, "footers": footers,
+                             "even_and_odd_headers": self.even_and_odd_headers})
+            inherited_headers, inherited_footers = headers, footers
+            blocks = []
+
+        for child in body:
+            if child.tag == q("w:sectPr"):
+                finish(child)
+                continue
+            blocks.extend(self.blocks(_container(child), main))
+            if child.tag == q("w:p"):
+                ppr = child.find(q("w:pPr"))
+                sect = ppr.find(q("w:sectPr")) if ppr is not None else None
+                if sect is not None:
+                    finish(sect)
+        if blocks or not sections or (len(body) and body[-1].tag != q("w:sectPr")):
+            finish(None)
+        footnotes = self.notes(self.by_type(main, "footnotes"), "footnote")
+        endnotes = self.notes(self.by_type(main, "endnotes"), "endnote")
+        custom = {name: self.z.read(name) for name in self.names if name.startswith("customXml/") and name.lower().endswith(".xml")}
+        return {"sections": sections, "stories": self.stories, "main_part": main, "footnotes": footnotes, "endnotes": endnotes, "media": self.media, "numbering": self.numbering, "customXml": custom, "diagnostics": self.diagnostics}
+
+
+def _container(child):
+    node = ET.Element("container")
+    node.append(child)
+    return node
+
+
+@guarded_conversion
+def read_docx(path):
+    """Return sections, stories, notes, media and resolved numbering from DOCX."""
+    with ZipFile(path) as archive:
+        budget = current_budget()
+        budget.zip_directory(archive)
+        budget.xml_parts(archive)
+        return _Reader(archive).read()

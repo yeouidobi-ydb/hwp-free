@@ -25,6 +25,52 @@
 
 *English: hwp-free converts Hancom HWP 5 / HWPX documents into editable Word DOCX without the Hangul word processor, preserving merged and nested tables, footnotes, comments, Hancom private-use symbols, charts, equations and numbering. It verifies every conversion against the source, and its `ai-pack` / `read-page` workflow gives AI agents page-grounded access to the Word-rendered output (PDF, page images, structured JSON and a SQLite index).*
 
+## v2 양방향 워크플로
+
+v1은 한글 문서를 Word로 가져오는 한 방향이었습니다. v2는 반대 방향, 곧 채워 넣은 Word 문서를 HWPX로 되돌리는 경로를 추가합니다. 이 경로에는 Word 프로그램이 필요 없습니다.
+
+### 지원서·신청서 작성 라운드트립 (Mode B)
+
+HWPX 양식 → Word(DOCX) 변환 → Word 또는 AI로 빈칸·체크박스·표 행·서명란 작성 → 원본 양식과 테두리 그대로 HWPX 역변환
+
+```powershell
+$cli = '.\scripts\hwp2docx.py'
+
+# 1. 양식을 앵커가 심어진 편집용 DOCX로 변환 (HWPX 입력만 지원)
+python $cli convert '.\template.hwpx' --roundtrip-anchors -o '.\edit.docx'
+
+# 2. edit.docx를 Word 또는 AI로 채운다 (아래 편집 규칙 참고)
+
+# 3. 원본 HWPX를 템플릿으로 삼아 역변환하고 무결성 검증
+python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx' --verify
+```
+
+- 반영하는 변경은 텍스트 채우기, 체크박스(☐/☑) 선택, 표 행 추가와 안전한 행 삭제, 문단 추가입니다. 서명란은 텍스트로 채웁니다.
+- 새 문서를 처음부터 쓰지 않고 원본 HWPX 패키지를 템플릿으로 사용하므로 원본의 서식과 표 테두리 구조가 그대로 유지됩니다. 변경하지 않은 문서는 원본과 바이트 단위로 같게 나옵니다.
+- 안전하게 반영할 수 없는 구조 변경이 있으면 조용히 넘기지 않고 `PARTIAL_APPLY_BLOCKED`로 중단하며 원인을 보고합니다. 반영 가능한 변경만 적용하려면 `--allow-partial`을 명시합니다.
+- 추적 변경이 남아 있으면(`TRACKED_CHANGES_PRESENT`), 편집 중 앵커가 사라지면(`ANCHORS_LOST`) 역변환을 거부합니다.
+- 템플릿은 HWPX여야 합니다. `.hwp` 양식은 한글에서 HWPX로 저장한 뒤 사용합니다.
+- **AI·사람 편집 규칙**: 문단을 지우고 다시 만들지 말고 기존 run의 텍스트를 제자리에서 수정하세요. 앵커 역할을 하는 `w:bookmarkStart`/`w:bookmarkEnd`는 삭제·이동·복제하지 마세요.
+
+### 범용 DOCX → HWPX 변환 (Mode A)
+
+원본 양식이 없는 Word 문서를 새 HWPX로 변환합니다.
+
+```powershell
+python $cli docx-to-hwpx '.\input.docx' -o '.\out.hwpx' --verify
+```
+
+**Mode A 범용 변환에서는 장평/자간이 기본값으로 정규화되며 이중선 굵기가 단순화될 수 있으므로, 기존 양식 보존이 중요할 때는 Mode B 라운드트립 사용 권장.**
+
+### `verify-hwpx` 무결성 게이트
+
+```powershell
+python $cli verify-hwpx '.\out.hwpx' --json
+python $cli verify-hwpx '.\out.hwpx' --source-docx '.\input.docx' --json
+```
+
+HWPX 패키지를 독립적으로 검사합니다. mimetype 순서와 저장 방식, container·manifest, XML 적합성, 글꼴·테두리·스타일 참조와 개수, 표 격자와 병합 셀, BinData 대응, CRC, 암호화 표지를 확인하고, `--source-docx`를 주면 원본 DOCX의 텍스트와도 대조합니다. `docx-to-hwpx`와 `roundtrip`의 `--verify`는 같은 검사를 거치며 실패하면 결과를 게시하지 않습니다. 이 검사는 한글 프로그램에서 열었을 때의 화면 배치를 보증하지는 않습니다.
+
 ## 실전 검증
 
 변환기는 쉬운 문서에서는 대부분 비슷하게 동작하고, 차이는 복잡한 서식 문서에서 드러납니다. `hwp-free`는 개발 단계부터 다음 문서 유형을 기준으로 삼았고, HWP 5.x와 HWPX 양쪽 모두에서 변환과 `--verify` 검증을 반복했습니다.
@@ -40,7 +86,8 @@
 
 ## 주요 기능
 
-- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성과 검증에 입력으로 쓸 수 있습니다.
+- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성과 검증, 그리고 HWPX 역변환(v2)의 입력으로 쓸 수 있습니다.
+- **역변환(v2)**: `roundtrip`(양식 보존 Mode B), `docx-to-hwpx`(범용 Mode A), `verify-hwpx`(HWPX 무결성 검사)
 - **보존하는 요소**: 병합·중첩 표, 체크박스, 각주·미주, 메모, 머리말·꼬리말, 이미지, OLE 미리보기, 차트, 수식(OMML), 자동 번호·글머리표, 하이퍼링크, 다단
 - **검증**(`--verify`): DOCX 구조, 원본 대비 텍스트·표 좌표·이미지·각주, 해시, (선택) Open XML SDK 스키마 검사
 - **AI pack**: Word 인쇄 출력 기준 PDF, 페이지 PNG, 구조화 JSON, 조회용 SQLite 색인
@@ -102,6 +149,12 @@ python $cli read-page '.\pack' --block <블록ID> --start 0 --count 12 --json
 
 # 검증
 python $cli verify '.\pack' --source '.\sample.hwp' --json
+
+# v2: DOCX를 HWPX로 (자세한 내용은 위 "v2 양방향 워크플로")
+python $cli convert '.\template.hwpx' --roundtrip-anchors -o '.\edit.docx'
+python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx' --verify
+python $cli docx-to-hwpx '.\input.docx' -o '.\out.hwpx' --verify
+python $cli verify-hwpx '.\out.hwpx' --json
 ```
 
 주요 플래그 (`--help`로 전체 확인)
@@ -112,6 +165,10 @@ python $cli verify '.\pack' --source '.\sample.hwp' --json
 | ai-pack | `-o/--output` 또는 위치 인자, `--engine`, `--dpi`, `--overwrite`, `--verify`, `--json` |
 | read-page | `--page`, `--pages N-M`, `--tables-only`, `--charts-only`, `--block`, `--start`, `--count`, `--series`, `--json` |
 | verify | `--source`, `--json` |
+| convert (HWPX 입력) | `--roundtrip-anchors` |
+| roundtrip | `--template`(필수), `-o/--output`(필수), `--verify`, `--allow-partial`, `--overwrite`, `--json` |
+| docx-to-hwpx | `-o/--output`(필수), `--verify`, `--overwrite`, `--json` |
+| verify-hwpx | `--source-docx`, `--json` |
 
 기본 출력명이 이미 있으면 `_v2`, `_v3`처럼 번호가 붙고, `-o`로 지정한 파일을 교체하려면 `--overwrite`가 필요합니다. 검증에 실패하면 종료 코드가 1이고 결과는 게시되지 않습니다.
 
@@ -134,10 +191,10 @@ python $cli verify '.\pack' --source '.\sample.hwp' --json
 
 ```powershell
 pip install -r requirements-dev.txt
-python -m pytest tests
+python -B -m unittest discover -s tests
 ```
 
-테스트는 합성 데이터로 구성되어 있어 외부 파일이 필요 없습니다.
+테스트는 테스트 코드가 직접 만든 합성 데이터로만 구성되어 있어 외부 파일과 Word가 필요 없습니다. Open XML SDK DLL이 없으면 해당 검사는 건너뜀(skipped)으로 처리됩니다.
 
 ## 스킬로 설치
 

@@ -16,7 +16,7 @@ else:
     from ai_pack import convert, create_pack, detect, publish, render
     from verifier import verify
 
-COMMANDS=("convert","ai-pack","read-page","verify","batch")
+COMMANDS=("convert","ai-pack","read-page","verify","verify-hwpx","batch","docx-to-hwpx","roundtrip")
 
 
 def output_name(path,overwrite=False,reserved=()):
@@ -42,6 +42,7 @@ def conversion_args(p):
     p.add_argument("--verify",action="store_true");p.add_argument("--strict",action="store_true")
     p.add_argument("--engine",choices=("auto","word","lo"),default="auto");p.add_argument("--dpi",type=int,default=150)
     p.add_argument("--json",action="store_true")
+    p.add_argument("--roundtrip-anchors",action="store_true")
 
 
 def _convert_command(a):
@@ -49,7 +50,11 @@ def _convert_command(a):
     if dest is None:
         if kind=="docx" and not a.outdir:dest=src
         else:dest=output_name((a.outdir or src.parent)/(src.stem+".docx"),a.overwrite)
-    report=convert(src,dest,a.overwrite,strict=a.strict)
+    options={"strict":a.strict}
+    if getattr(a,"roundtrip_anchors",False):
+        if kind!="hwpx":raise ValueError("--roundtrip-anchors requires an HWPX input")
+        options["roundtrip_anchors"]=True
+    report=convert(src,dest,a.overwrite,**options)
     result=dict(report)
     dest=Path(dest).resolve()
     if a.ai_pack is not None:
@@ -240,6 +245,9 @@ def main(argv=None):
     r.add_argument("--tables-only",action="store_true");r.add_argument("--charts-only",action="store_true");r.add_argument("--block")
     r.add_argument("--start",type=int,default=0);r.add_argument("--count",type=int,default=20);r.add_argument("--series",type=int);r.add_argument("--json",action="store_true")
     v=sub.add_parser("verify");v.add_argument("input",type=Path);v.add_argument("--source",type=Path);v.add_argument("--json",action="store_true")
+    h=sub.add_parser("verify-hwpx");h.add_argument("input",type=Path);h.add_argument("--source-docx",type=Path);h.add_argument("--json",action="store_true")
+    d=sub.add_parser("docx-to-hwpx");d.add_argument("input",type=Path);d.add_argument("-o","--output",type=Path,required=True);d.add_argument("--overwrite",action="store_true");d.add_argument("--json",action="store_true");d.add_argument("--verify",action="store_true")
+    t=sub.add_parser("roundtrip");t.add_argument("input",type=Path);t.add_argument("--template",type=Path,required=True);t.add_argument("-o","--output",type=Path,required=True);t.add_argument("--verify",action="store_true");t.add_argument("--allow-partial",action="store_true");t.add_argument("--overwrite",action="store_true");t.add_argument("--json",action="store_true")
     a=p.parse_args(args)
     try:
         if a.command=="convert":result=convert_command(a)
@@ -248,6 +256,24 @@ def main(argv=None):
             result=create_pack(a.input,out,a.engine,a.dpi,a.overwrite, verify_callback=(lambda staged: verify(staged,a.input)) if a.verify else None)
             if a.verify and result["verification"].get("docx"):result["verification"]["docx"]=str(Path(out).resolve()/"source.docx")
         elif a.command=="verify":result=verify(a.input,a.source)
+        elif a.command=="verify-hwpx":
+            if __package__:
+                from .verify_hwpx import verify_hwpx
+            else:
+                from verify_hwpx import verify_hwpx
+            result=verify_hwpx(a.input,source_docx=a.source_docx)
+        elif a.command=="docx-to-hwpx":
+            if __package__:
+                from .hwpx_writer import docx_to_hwpx
+            else:
+                from hwpx_writer import docx_to_hwpx
+            result=docx_to_hwpx(a.input,a.output,overwrite=a.overwrite)
+        elif a.command=="roundtrip":
+            if __package__:
+                from .hwpx_roundtrip import roundtrip
+            else:
+                from hwpx_roundtrip import roundtrip
+            result=roundtrip(a.input,a.template,a.output,verify=a.verify,allow_partial=a.allow_partial,overwrite=a.overwrite)
         elif a.command=="read-page":
             if a.start<0 or a.count<1:raise ValueError("Invalid block slice")
             result=read_command(a)

@@ -57,6 +57,19 @@ def final_empty_paragraph(p):
             and all(not (n.text or "") for n in p.iter() if local(n)=="t"))
 
 
+def same_parity_story(root, kind):
+    """Conservatively identify identical odd/even stories in one section."""
+    controls=root.findall("./{*}p/{*}run/{*}ctrl/{*}"+kind)
+    odd=[first(node,"subList") for node in controls if attr(node,"applyPageType")=="ODD_PAGE"]
+    even=[first(node,"subList") for node in controls if attr(node,"applyPageType")=="EVEN_PAGE"]
+    if len(odd)!=1 or len(even)!=1 or odd[0] is None or even[0] is None:return False
+    def structure(node):
+        # Paragraph identifiers are package-local identities, not content.
+        attrs=tuple(sorted((k,v) for k,v in node.attrib.items() if not (local(node)=="p" and k=="id")))
+        return node.tag,attrs,node.text,node.tail,tuple(structure(child) for child in node)
+    return structure(odd[0])==structure(even[0])
+
+
 def final_table_tail(root):
     """Return only the table host and trailing candidate paragraphs, if any."""
     count=len(root)
@@ -91,8 +104,11 @@ class Story:
 
 
 class Engine:
-    def __init__(self,source,accepted):
+    def __init__(self,source,accepted,roundtrip_anchors=False):
         self.src=source
+        self.roundtrip_anchors=roundtrip_anchors
+        self.anchor_candidates=[]
+        self.anchor_paths={}
         self.accept=accepted
         self.pkg=Package()
         compat = self.pkg.tree("word/settings.xml").find(q("w:compat"))
@@ -163,6 +179,10 @@ class Engine:
                 track=parent is self.body and el in self.final_body_record_targets
                 clear_story=not (story.fields or story.deleted or story.inserted or story.mark) if track else False
                 self.paragraph(el,parent,story,depth)
+                if self.roundtrip_anchors and el in self.anchor_paths:
+                    emitted = parent[start:]
+                    if len(emitted)==1 and emitted[0].tag==q("w:p"):
+                        self.anchor_candidates.append((self.anchor_part,self.anchor_paths[el],el,emitted[0]))
                 if track:
                     self.final_body_records[el]=(parent[start:],clear_story and not (story.fields or story.deleted or story.inserted or story.mark))
                 if parent is self.body and lines and len(parent)>start:
@@ -411,7 +431,11 @@ class Engine:
                 apply={"EVEN_PAGE":"even","ODD_PAGE":"default"}.get(attr(node,"applyPageType"),"default")
                 if apply=="even" or attr(node,"applyPageType")=="ODD_PAGE":
                     settings=self.pkg.tree("word/settings.xml")
-                    if settings.find(q("w:evenAndOddHeaders")) is None:w(settings,"evenAndOddHeaders")
+                    if settings.find(q("w:evenAndOddHeaders")) is None:
+                        # The default settings template has later schema entries;
+                        # appending here makes the resulting DOCX invalid.
+                        successor=first(settings,"characterSpacingControl")
+                        settings.insert(settings.index(successor) if successor is not None else 0,elem("w:evenAndOddHeaders"))
                 part,root=self.header(name,apply)
                 self.story_part(node,part,root,depth)
             elif name=="pageNum":self.page_number(node)
@@ -584,6 +608,19 @@ class Engine:
     def page_setup(self,src):
         page=first(src,"pagePr")
         if page is None:return
+        visibility=first(src,"visibility")
+        if visibility is not None:
+            hidden={kind:attr(visibility,"hideFirst"+kind.capitalize(),"0") in ("1","true") for kind in ("header","footer")}
+            if any(hidden.values()):
+                w(self.section,"titlePg")
+                for kind in ("header","footer"):
+                    if hidden[kind]:
+                        _,root=self.header(kind,"first")
+                        w(root,"p")
+                    else:
+                        # The regular story is selected after its controls have
+                        # been processed, at the end of the section.
+                        self._first_unhidden.add(kind)
         width=num(page,"width");height=num(page,"height")
         if attr(page,"landscape")=="NARROWLY" and width<height:width,height=height,width
         w(self.section,"pgSz",w=twips(width),h=twips(height),orient="landscape" if width>height else "portrait")
@@ -706,16 +743,39 @@ class Engine:
                 size.set(q("w:val"),"2")
 
     def convert(self):
+        previous_headers={}
         for index,path in enumerate(self.src.sections):
             checkpoint()
             if self.section is not None:self.section_break()
             self.stats["sections"]+=1
-            self.location=path;self.section=elem("w:sectPr");self.header_parts={};self.page_fields={}
+            self.location=path;self.section=elem("w:sectPr");self.header_parts={};self.page_fields={};self._first_unhidden=set()
             root=xml(self.src.z.read(path))
+            if self.roundtrip_anchors:
+                self.anchor_part=path
+                self.anchor_paths={node: root.getroottree().getelementpath(node) for node in root.iter("{http://www.hancom.co.kr/hwpml/2011/paragraph}p")}
             tail=final_table_tail(root) if index==len(self.src.sections)-1 else ()
             self.final_body_record_targets=set(tail)
             self.final_body_records={} if tail else None
             self.blocks(root,self.body,Story())
+            for kind in self._first_unhidden:
+                ref=next((n for n in self.section.findall(q("w:"+kind+"Reference")) if n.get(q("w:type"))=="default"),None)
+                if ref is None:ref=previous_headers.get((kind,"default"))
+                even_ref=next((n for n in self.section.findall(q("w:"+kind+"Reference")) if n.get(q("w:type"))=="even"),None)
+                if even_ref is None:even_ref=previous_headers.get((kind,"even"))
+                if even_ref is not None and (ref is None or ref.get(q("r:id")) != even_ref.get(q("r:id"))) and not same_parity_story(root,kind):
+                    page_type=first(self.section,"pgNumType")
+                    start=attr(page_type,q("w:start")) if page_type is not None else ""
+                    if not start or not start.isdigit() or int(start) < 1:
+                        raise ValueError("Cannot resolve first-page header/footer parity across sections")
+                    if int(start) % 2 == 0:ref=even_ref
+                if ref is None:
+                    _,empty=self.header(kind,"first");w(empty,"p")
+                else:
+                    copy=deepcopy(ref);copy.set(q("w:type"),"first");self.section.insert(0,copy)
+            for kind in ("header","footer"):
+                for typ in ("default","even"):
+                    ref=next((n for n in self.section.findall(q("w:"+kind+"Reference")) if n.get(q("w:type"))==typ),None)
+                    if ref is not None:previous_headers[kind,typ]=deepcopy(ref)
             self.fit_forms()
             if self.final_body_records is not None:self.compact_final_table_blanks(root)
         unicode_list_labels(self.styles.numbering)
@@ -728,7 +788,7 @@ class Engine:
 
 @guarded_conversion
 def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLike, *,
-                    accept_revisions: bool=True, strict: bool=False) -> dict:
+                    accept_revisions: bool=True, strict: bool=False, roundtrip_anchors: bool=False) -> dict:
     src=Path(input_path).resolve(strict=True);dest=Path(output_path).resolve()
     if dest.exists():raise FileExistsError(dest)
     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -737,8 +797,14 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
         budget.zip_directory(z)
         budget.xml_parts(z)
         source=Source(z)
-        eng=Engine(source,accept_revisions)
+        eng=Engine(source,accept_revisions,roundtrip_anchors)
         eng.convert()
+        if roundtrip_anchors:
+            if __package__:
+                from .hwpx_roundtrip import embed_anchors
+            else:
+                from hwpx_roundtrip import embed_anchors
+            embed_anchors(eng, digest(src))
         if strict and any(v["severity"] in ("warning","error") for v in eng.issues):
             raise ValueError(f"Strict conversion rejected issues: {eng.issues[-1]}")
         fd,tmp=tempfile.mkstemp(dir=dest.parent,suffix=".docx");os.close(fd)

@@ -1,6 +1,6 @@
 ---
 name: hwp-to-docx
-description: Convert Korean Hancom HWP 5 and HWPX to editable DOCX or PDF. Read and analyze 한글 제안서, 표, 병합 셀, 각주, 그림, 차트 and native Word DOCX in their Word print layout. Use ai-pack and read-page when a user needs page images, exact source values, or page-specific evidence.
+description: Convert Korean Hancom HWP 5 and HWPX to editable DOCX or PDF, and write DOCX back to HWPX (form round trip, DOCX to HWPX, HWPX verification). Read and analyze 한글 제안서, 표, 병합 셀, 각주, 그림, 차트 and native Word DOCX in their Word print layout. Use ai-pack and read-page when a user needs page images, exact source values, or page-specific evidence.
 ---
 
 # 한글 문서 변환과 페이지 판독
@@ -40,6 +40,29 @@ if ($charts.objects.Count) { python $cli read-page '.\pack' --block $charts.obje
 ```
 
 **document.pdf**는 실제 Word 인쇄 출력이며 PNG의 기준이다. **document.md**는 훑어보기용 텍스트다. **document.json**에는 문단·자동 번호·표 셀·그림·차트·각주 스토리와 PDF 텍스트 좌표가 들어 있다. **read_index.sqlite**는 같은 모델의 페이지·블록 조회용 색인이다. **manifest.json**은 산출물 해시와 페이지 동기화 근거를, **conversion_report.json**은 HWP/HWPX 변환 이슈와 원본 해시를 기록한다. 원래 DOCX로 만든 팩은 `source.docx`에 원본 바이트를 보관한다. 표 스팬, 차트 캐시, 추적이 어려운 블록의 처리 방법은 [AI View schema](references/AI_VIEW_SCHEMA.md)를 참고한다.
+
+## v2 양방향 워크플로 (DOCX를 HWPX로)
+
+Word 인쇄 출력은 필요 없다. 아래 명령은 모두 Word를 실행하지 않는다.
+
+```powershell
+# 1. 양식(HWPX)을 앵커가 심어진 편집용 DOCX로 변환
+python $cli convert '.\template.hwpx' --roundtrip-anchors -o '.\edit.docx'
+# 2. Word 또는 AI가 edit.docx를 채운다
+# 3. 원본 양식 그대로 HWPX로 역변환하고 무결성 검증
+python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx' --verify
+# 범용 DOCX를 새 HWPX로 변환 (Mode A)
+python $cli docx-to-hwpx '.\input.docx' -o '.\out.hwpx' --verify
+# HWPX 무결성 검사
+python $cli verify-hwpx '.\out.hwpx' --json
+```
+
+- `--roundtrip-anchors`는 HWPX 입력에서만 쓸 수 있다. 원본과 대응이 분명한 문단에 `w:bookmarkStart`/`w:bookmarkEnd` 앵커가 붙고, 원본 해시 매니페스트가 DOCX에 들어간다.
+- **AI 편집 규칙(중요)**: 기존 run의 텍스트를 제자리(in place)에서 수정한다. 문단·셀·행을 지우고 다시 만들거나 서식 run을 합치지 않는다. `w:bookmarkStart`/`w:bookmarkEnd`를 삭제·이동·복제하지 않는다. 앵커가 사라지면 `ANCHORS_LOST`로 거부된다.
+- `roundtrip`이 적용하는 변경은 텍스트 채우기, 체크박스(☐/☑), 표 행 추가·안전한 행 삭제, 문단 추가다. 적용할 수 없는 구조 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 원인을 `issues`에 보고한다. 적용 가능한 변경만 반영하려면 `--allow-partial`을 명시한다. 추적 변경(tracked changes)이 남아 있으면 먼저 수락하거나 거부한다. 템플릿은 HWPX여야 한다(HWP 5 양식은 한글에서 HWPX로 저장).
+- 결과가 이미 있으면 `OUTPUT_EXISTS`이며 `--overwrite`로 교체한다. 출력은 새 패키지 검증을 통과한 뒤에만 게시된다.
+- `docx-to-hwpx`(Mode A)는 서식을 원본 양식 없이 새로 구성한다. 장평·자간은 기본값으로 정규화되고 이중선 굵기는 단순화될 수 있다. 기존 양식 보존이 중요하면 Mode B(`roundtrip`)를 쓴다.
+- `verify-hwpx`는 mimetype, container, manifest, XML, 글꼴·테두리·스타일 참조, 표 격자, BinData, CRC, 암호화 표지를 검사한다. 필드 `ok`와 종료 코드를 함께 확인하고, `--source-docx`로 원본 DOCX와 텍스트를 대조할 수 있다.
 
 ## 실행 환경과 재현 범위
 
