@@ -8,13 +8,29 @@ hwp-free는 한컴 HWP 5(`.hwp`)와 HWPX(`.hwpx`) 문서를 한글 프로그램 
 
 ## 기능
 
-- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성·검증과 HWPX 변환의 입력으로 씁니다.
-- **보존 요소**: 가로·세로 병합 셀과 중첩 표, 각주·미주(Word 각주), 메모(Word 메모), 머리말·꼬리말, 이미지, 삽입 개체(OLE)의 미리보기 그림, 차트(Word 차트), 수식(OMML), 자동 번호·글머리표, 하이퍼링크, 다단
-- **기호**: 양식 체크박스는 ☐/☑ 문자로, 한컴 사용자 정의 영역(PUA) 기호는 표준 유니코드로 바꿉니다.
-- **검증**(`--verify`): 원본을 다시 읽어 텍스트·표 좌표·이미지·각주·번호를 대조하고 DOCX 구조와 해시를 검사합니다. Open XML SDK 스키마 검사는 선택입니다. 실패하면 결과를 내보내지 않습니다.
-- **AI pack**: Word 인쇄 출력 기준 PDF, 페이지 PNG, 구조화 JSON, 조회용 SQLite 색인
-- **Word → 한글(HWPX)**: `roundtrip`(원본 양식 유지), `docx-to-hwpx`(일반 DOCX), `verify-hwpx`(HWPX 무결성 검사)
-- **변환 전 거부**: 암호화·배포용 보호 HWP/HWPX와 HWPML 2.x 단일 XML 파일은 변환 전에 거부합니다. 압축 해제 크기, XML 깊이, 처리 시간에도 상한이 있습니다.
+### 한글 → Word (`convert`, `batch`)
+
+- `.hwp`(HWP 5)와 `.hwpx` 파일을 Word에서 편집할 수 있는 `.docx`로 바꿉니다. 폴더 단위 일괄 변환도 됩니다.
+- 병합 셀과 표 안의 표, 각주·미주, 메모, 머리말·꼬리말, 이미지, 차트, 수식, 자동 번호·글머리표, 하이퍼링크, 다단을 Word에서 그대로 고칠 수 있는 형태로 옮깁니다. 삽입 개체(OLE)는 미리보기 그림으로 들어갑니다.
+- 양식의 체크박스는 ☐/☑ 문자로, 한컴 전용 특수기호(PUA)는 표준 유니코드 문자로 바꿉니다.
+- `--verify`를 주면 만든 DOCX를 원본과 다시 대조합니다. 텍스트, 표의 셀 위치, 이미지, 각주, 번호가 맞지 않으면 결과 파일을 내보내지 않습니다.
+
+### AI가 읽을 수 있게 만들기 (`ai-pack`, `read-page`)
+
+- `ai-pack`은 Word로 실제 인쇄한 결과를 기준으로 PDF, 쪽별 이미지, 구조화한 JSON, 검색용 SQLite 색인을 한 폴더에 만듭니다. Word가 필요하고, HWP·HWPX·DOCX를 입력으로 받습니다.
+- `read-page`는 이 폴더에서 원하는 쪽, 표, 차트 수치를 꺼냅니다. 결과에 쪽 번호와 표 셀 위치가 붙어 있어 AI가 출처를 댈 수 있습니다.
+
+### Word → 한글 (`roundtrip`, `docx-to-hwpx`, `verify-hwpx`)
+
+- `roundtrip`: HWPX 양식을 DOCX로 바꿔 빈칸을 채운 뒤, 채운 내용만 원본 양식에 넣어 HWPX로 만듭니다. 서식과 표 테두리는 원본 그대로입니다.
+- `docx-to-hwpx`: 원본 양식이 없는 일반 Word 문서를 새 HWPX로 만듭니다.
+- `verify-hwpx`: 만든 HWPX 파일의 구조가 올바른지 검사합니다.
+- 세 명령 모두 Word 프로그램 없이 동작합니다.
+
+### 처리할 수 없는 파일
+
+- 암호가 걸린 문서, 배포용으로 보호된 문서, 옛 HWPML 2.x 파일은 변환을 시작하기 전에 알리고 멈춥니다.
+- 압축을 풀면 지나치게 커지는 파일, 구조가 지나치게 깊은 파일, 처리 시간이 상한을 넘는 파일도 중간에 멈춥니다.
 
 ## 요구 사항
 
@@ -23,6 +39,7 @@ hwp-free는 한컴 HWP 5(`.hwp`)와 HWPX(`.hwpx`) 문서를 한글 프로그램 
 - Windows + Microsoft Word 데스크톱: `ai-pack`, `--pdf`, `--engine word`
 - Windows PowerShell 5.1: Open XML SDK 스키마 검사(선택)
 - `--engine lo`는 WSL의 LibreOffice를 호출합니다. 기본값 `auto`는 Windows에서 Word를 씁니다.
+- 현재 Windows 기준으로 개발·테스트했습니다. `ai-pack`과 `--pdf`는 Windows 전용이며, macOS 지원은 추후 예정입니다.
 
 ## 설치
 
