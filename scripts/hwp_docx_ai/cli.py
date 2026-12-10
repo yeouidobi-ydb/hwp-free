@@ -247,6 +247,7 @@ def main(argv=None):
     v=sub.add_parser("verify");v.add_argument("input",type=Path);v.add_argument("--source",type=Path);v.add_argument("--json",action="store_true")
     h=sub.add_parser("verify-hwpx");h.add_argument("input",type=Path);h.add_argument("--source-docx",type=Path);h.add_argument("--json",action="store_true")
     d=sub.add_parser("docx-to-hwpx");d.add_argument("input",type=Path);d.add_argument("-o","--output",type=Path,required=True);d.add_argument("--overwrite",action="store_true");d.add_argument("--json",action="store_true");d.add_argument("--verify",action="store_true")
+    font_group=d.add_mutually_exclusive_group();font_group.add_argument("--match-source-font",action="store_true");font_group.add_argument("--keep-docx-fonts",action="store_true");font_group.add_argument("--target-font")
     t=sub.add_parser("roundtrip");t.add_argument("input",type=Path);t.add_argument("--template",type=Path,required=True);t.add_argument("-o","--output",type=Path,required=True);t.add_argument("--verify",action="store_true");t.add_argument("--allow-partial",action="store_true");t.add_argument("--overwrite",action="store_true");t.add_argument("--json",action="store_true")
     a=p.parse_args(args)
     try:
@@ -267,7 +268,7 @@ def main(argv=None):
                 from .hwpx_writer import docx_to_hwpx
             else:
                 from hwpx_writer import docx_to_hwpx
-            result=docx_to_hwpx(a.input,a.output,overwrite=a.overwrite)
+            result=docx_to_hwpx(a.input,a.output,overwrite=a.overwrite,keep_docx_fonts=a.keep_docx_fonts,target_font=a.target_font)
         elif a.command=="roundtrip":
             if __package__:
                 from .hwpx_roundtrip import roundtrip

@@ -66,6 +66,15 @@ def source_model(source):
             if t in ("header","footer","footNote","endNote"):
                 story=t.lower();deleted=set()
             if t=="fieldBegin" and n.get("type")=="MEMO":story="comment";deleted=set()
+            if t=="pageNum" and attr(n,"pos","BOTTOM_CENTER")!="NONE":
+                target="header" if attr(n,"pos","BOTTOM_CENTER").startswith("TOP") else "footer"
+                # The converter replaces an earlier page-number paragraph in
+                # the same section and story, while retaining other story text.
+                previous=page_fields.get(target)
+                if previous is not None:
+                    del text[target][previous:previous+2]
+                page_fields[target]=len(text[target])
+                text[target].extend([attr(n,"sideChar"), attr(n,"sideChar")])
             if t=="drawText":deleted=set()
             if deleted and (t=="tbl" or t in SHAPES):
                 advance_revision_markers(n,deleted)
@@ -122,7 +131,9 @@ def source_model(source):
             for ch in content:
                 visit(ch,deleted,story,inside or t=="t",char_key)
                 if (inside or t=="t") and ch.tail and not deleted:text[story].append(translate_pua(ch.tail,hwpx_pua_font(charprs.get(char_key),faces)))
-        for path in pkg.sections:visit(xml(z.read(path)),set(),"body")
+        for path in pkg.sections:
+            page_fields={}
+            visit(xml(z.read(path)),set(),"body")
     return tables,images,charts,{k:"".join(v) for k,v in text.items()},sizes,list_count
 
 
@@ -150,9 +161,6 @@ def accepted_word_text(root):
     out=[]
     def walk(n):
         if n.tag in {q("w:del"),q("w:moveFrom"),q("w:pPr"),q("w:rPr"),q("m:oMath")}:return
-        if n.tag==q("w:p") and n.xpath("./w:fldSimple[normalize-space(@w:instr)='PAGE']",namespaces=NS):
-            sides=n.xpath("./w:r/w:t/text()",namespaces=NS)
-            if all(len(value.strip())<=1 and not value.strip().isalnum() for value in sides):return
         if n.tag==q("w:fldSimple") and n.get(q("w:instr"),"").strip()=="PAGE":return
         if n.tag==q("w:t"):out.append(n.text or "")
         elif n.tag==q("w:tab"):out.append("\t")

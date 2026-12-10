@@ -56,6 +56,26 @@ def _pct_fiftieths(width):
         return 0
 
 
+def repair_nonpositive_grid(widths, part, diagnostics=None):
+    """Make explicit grid columns positive and report any required adjustment."""
+    if not widths or all(x > 0 for x in widths):
+        return widths
+    original = list(widths)
+    resolved = [max(1, x) for x in original]
+    excess = sum(resolved) - sum(max(0, x) for x in original)
+    for i in sorted(range(len(resolved)), key=lambda i: resolved[i], reverse=True):
+        taken = min(excess, resolved[i] - 1)
+        resolved[i] -= taken
+        excess -= taken
+        if not excess:
+            break
+    if diagnostics is not None:
+        diagnostics.append({"kind": "degraded_table_geometry", "feature": "nonpositive_grid_width",
+                            "part": part, "source_grid": original, "resolved_grid": list(resolved),
+                            "resolution": "minimum 1 twip; nonnegative total retained when possible"})
+    return resolved
+
+
 def resolve_pct_grid(grid, table_pr, rows):
     """Rebuild a collapsed tblGrid of an autofit table from pct cell widths.
 
@@ -800,6 +820,7 @@ class _Reader:
                       "blocks": self.blocks(cell, owner, paragraph_pr, run_pr)} for cell in row.findall(q("w:tc"))]
             rows.append({"trPr": self.resolve_colors(_merge(row_pr, row.find(q("w:trPr")))),
                          "tblPrEx": deepcopy(exception), "cells": cells})
+        widths = repair_nonpositive_grid(widths, owner, self.diagnostics)
         resolved = resolve_pct_grid(widths, table_pr, rows)
         if resolved is not None:
             self.diagnostics.append({"kind": "degraded_table_geometry", "feature": "collapsed_grid_pct_widths",

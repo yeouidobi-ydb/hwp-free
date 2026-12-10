@@ -115,9 +115,11 @@ def protected_part_digest(name, data, package_names):
         return _hash(json.dumps(relationships,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode())
     return _hash(data)
 
-def embed_anchors(engine, template_hash, *, legacy=False):
+def embed_anchors(engine, template_hash, *, legacy=False, old_projection=False):
     """Attach mappings to unambiguous direct text runs of source paragraphs."""
     pkg = engine.pkg
+    item = ITEM
+    namespace = MANIFEST
     if ITEM in pkg.parts or ITEM in pkg.trees:
         raise ValueError("Roundtrip manifest part already exists")
     records = []
@@ -209,6 +211,12 @@ def embed_anchors(engine, template_hash, *, legacy=False):
                 value=text.text or ''
                 segments.append({'text_index':index, 'text':value, 'start':start, 'end':start+len(value)})
                 start+=len(value)
+        if (not old_projection and not legacy and texts and not source_text
+                and target.getparent().tag == q("w:tc") and not list(target.iter(q("w:t")))):
+            # A childless hp:t may be suppressed by conversion (e.g. after colPr).
+            # Expose the existing source text slot as a plain editable Word run.
+            empty = ET.SubElement(target, q("w:r"))
+            ET.SubElement(empty, q("w:t"))
         if source_text != _text(target) or any(x.tag in (q("w:tab"),q("w:br"),q("w:drawing"),q("w:fldChar")) for run in target.iter(q("w:r")) for x in run.iter()):
             continue
         token = "Db" + base64.b32encode(hashlib.sha256((part+"|"+path).encode()).digest()[:12]).decode().rstrip("=")
@@ -227,11 +235,11 @@ def embed_anchors(engine, template_hash, *, legacy=False):
             if not runs: record.update(empty_char=empty_char)
         records.append(record)
     baseline = _part_bytes(pkg, MAIN)
-    root = ET.Element("{%s}roundtrip" % MANIFEST, nsmap={None:MANIFEST})
-    pkg.part(ITEM,root,"application/xml")
-    pkg.rel(MAIN,ITEM,"customXml")
+    root = ET.Element("{%s}roundtrip" % namespace, nsmap={None:namespace})
+    pkg.part(item,root,"application/xml")
+    pkg.rel(MAIN,item,"customXml")
     names=pkg.parts.keys() | pkg.trees.keys()
-    protected = {n:protected_part_digest(n,_part_bytes(pkg,n),names) for n in names if n not in (MAIN,ITEM)}
+    protected = {n:protected_part_digest(n,_part_bytes(pkg,n),names) for n in names if n not in (MAIN,item)}
     manifest = {"version":1,"template_sha256":template_hash,"anchors":records,
                 "baseline":base64.b64encode(zlib.compress(baseline)).decode(),"protected":protected}
     root.text = base64.b64encode(json.dumps(manifest,ensure_ascii=False,separators=(",",":")).encode()).decode()
@@ -240,6 +248,8 @@ def _bookmarks(root):
     found = {}
     for p in root.iter(q("w:p")):
         for mark in p.iter(q("w:bookmarkStart")):
+            if _nearest(mark, q("w:p")) is not p:
+                continue
             name = mark.get(q("w:name"), "")
             if name.startswith("Db"):
                 found.setdefault(name,[]).append(p)
@@ -248,7 +258,7 @@ def _bookmarks(root):
 def _masked(root, names):
     root = copy.deepcopy(root)
     for p in root.iter(q("w:p")):
-        if any(x.get(q("w:name")) in names for x in p.iter(q("w:bookmarkStart"))):
+        if any(x.get(q("w:name")) in names and _nearest(x, q("w:p")) is p for x in p.iter(q("w:bookmarkStart"))):
             for t in p.iter(q("w:t")):
                 t.text = ""
                 t.attrib.pop("{http://www.w3.org/XML/1998/namespace}space", None)
@@ -680,8 +690,11 @@ def roundtrip(edited_docx, template_hwpx, output_path, *, verify=True, allow_par
         entries=z.namelist()
         if len(set(entries)) != len(entries):
             return _result('ANCHORS_LOST','Duplicate DOCX ZIP entries are not allowed.',out)
-        if ITEM not in entries:
-            return _result("ANCHORS_LOST","Roundtrip manifest is missing.",out)
+        manifest_items = [n for n in (ITEM,) if n in entries]
+        if len(manifest_items) != 1:
+            return _result("ANCHORS_LOST","Roundtrip manifest is missing or ambiguous.",out)
+        item = manifest_items[0]
+        namespace = MANIFEST
         try:
             def no_duplicates(pairs):
                 result={}
@@ -690,10 +703,10 @@ def roundtrip(edited_docx, template_hwpx, output_path, *, verify=True, allow_par
                         raise ValueError('Duplicate manifest key: '+key)
                     result[key]=value
                 return result
-            if z.getinfo(ITEM).file_size > 64 * 1024 * 1024:
+            if z.getinfo(item).file_size > 64 * 1024 * 1024:
                 raise ValueError('Manifest exceeds the 64 MiB limit')
-            manifest_root=_parse(z.read(ITEM))
-            if manifest_root.tag != '{%s}roundtrip' % MANIFEST or len(manifest_root) or manifest_root.attrib:
+            manifest_root=_parse(z.read(item))
+            if manifest_root.tag != '{%s}roundtrip' % namespace or len(manifest_root) or manifest_root.attrib:
                 raise ValueError('Invalid roundtrip manifest XML')
             manifest=json.loads(base64.b64decode((manifest_root.text or ''),validate=True),object_pairs_hook=no_duplicates)
             if not isinstance(manifest,dict) or set(manifest)!={'version','template_sha256','anchors','baseline','protected'} or type(manifest['version']) is not int or manifest['version']!=1:
@@ -722,7 +735,7 @@ def roundtrip(edited_docx, template_hwpx, output_path, *, verify=True, allow_par
                 from hwpx_xml import Source
                 from resource_guard import guarded_conversion
             @guarded_conversion
-            def regenerate(legacy=False):
+            def regenerate(legacy=False, source_fonts=True, old_projection=False):
                 with ZipFile(io.BytesIO(raw_template)) as original:
                     budget.zip_directory(original)
                     budget.xml_parts(original)
@@ -731,12 +744,18 @@ def roundtrip(edited_docx, template_hwpx, output_path, *, verify=True, allow_par
                         raise ValueError('Duplicate template ZIP entries are not allowed')
                     engine=Engine(Source(original),True,True)
                     engine.convert()
-                    embed_anchors(engine,_hash(raw_template),legacy=legacy)
-                    root=_parse(_part_bytes(engine.pkg,ITEM))
+                    if source_fonts:
+                        if __package__:
+                            from .source_fonts import add_to_package
+                        else:
+                            from source_fonts import add_to_package
+                        add_to_package(engine)
+                    embed_anchors(engine,_hash(raw_template),legacy=legacy,old_projection=old_projection)
+                    root=_parse(_part_bytes(engine.pkg,item))
                     return json.loads(base64.b64decode(root.text or '',validate=True),object_pairs_hook=no_duplicates)
             expected=regenerate()
             canonical=lambda value: json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'))
-            if canonical(manifest)!=canonical(expected) and canonical(manifest)!=canonical(regenerate(legacy=True)):
+            if canonical(manifest)!=canonical(expected) and not any(canonical(manifest)==canonical(regenerate(legacy=legacy, source_fonts=fonts, old_projection=old)) for legacy, fonts, old in ((True, True, False), (False, False, False), (True, False, False), (False, True, True), (False, False, True))):
                 raise ValueError('Manifest differs from the independently regenerated template projection')
             current=_parse(z.read(MAIN))
             baseline=_parse(baseline_data)
@@ -754,7 +773,7 @@ def roundtrip(edited_docx, template_hwpx, output_path, *, verify=True, allow_par
                 return _result('ANCHORS_LOST','Invalid protected OPC declaration: '+str(exc),out)
             if actual!=expected:
                 issues.append({"reason":"UNREPRESENTED_PART_CHANGE","part":name})
-        extra=names-set(protected)-{MAIN,ITEM}
+        extra=names-set(protected)-{MAIN,item}
         issues.extend({"reason":"UNREPRESENTED_PART_ADDED","part":name} for name in sorted(extra))
         before=_bookmarks(baseline)
         records=manifest.get("anchors",[])

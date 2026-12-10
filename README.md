@@ -64,6 +64,23 @@ Mode A는 장평·자간, 한글·원문자 번호(`가나다`, `①②③`), Wi
 
 **Mode A 범용 변환에서는 이중선 굵기가 단순화될 수 있으므로, 기존 양식 보존이 중요할 때는 Mode B 라운드트립 사용 권장.**
 
+### 원본 한글 글씨체 자동 기억·복원 (v2.2)
+
+`convert`로 HWP/HWPX를 DOCX로 바꿀 때, 원본 본문과 표에서 한글 글자 수가 가장 많은 글씨체를 대표 글씨체로 정해 DOCX 안의 별도 파트(`customXml/hwpFreeSourceFonts.xml`)에 기록합니다. Word에서 보이는 본문과 서식은 바뀌지 않습니다.
+
+이 DOCX를 Word에서 맑은 고딕, Calibri 등 어떤 글꼴로 편집하더라도 `docx-to-hwpx`로 되돌리면 글씨체가 원본 한글 글씨체로 자동 통일됩니다. 적용된 글씨체는 결과 JSON의 `source_font_restored.font`에서 확인합니다.
+
+```powershell
+# 기본값: 원본 한글 글씨체로 통일 (--match-source-font와 같음)
+python $cli docx-to-hwpx '.\edited.docx' -o '.\out.hwpx' --verify --json
+# Word에서 지정한 글꼴을 그대로 유지
+python $cli docx-to-hwpx '.\edited.docx' -o '.\out.hwpx' --keep-docx-fonts --json
+# 지정한 글씨체 하나로 통일
+python $cli docx-to-hwpx '.\edited.docx' -o '.\out.hwpx' --target-font 'HY신명조' --json
+```
+
+세 옵션은 함께 쓸 수 없습니다. 글씨체 기록이 없는 일반 DOCX는 기본값에서 자체 글꼴을 유지하며, 이때 `source_font_restored.font`는 `null`입니다.
+
 ### `verify-hwpx` 무결성 게이트
 
 ```powershell
@@ -90,6 +107,7 @@ HWPX 패키지를 독립적으로 검사합니다. mimetype 순서와 저장 방
 
 - **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성과 검증, 그리고 HWPX 역변환(v2)의 입력으로 쓸 수 있습니다.
 - **역변환(v2)**: `roundtrip`(양식 보존 Mode B), `docx-to-hwpx`(범용 Mode A), `verify-hwpx`(HWPX 무결성 검사)
+- **원본 한글 글씨체 자동 기억·복원(v2.2)**: `convert` 때 기록한 원본 대표 글씨체로 `docx-to-hwpx` 결과를 통일 (`--keep-docx-fonts`, `--target-font`로 변경)
 - **보존하는 요소**: 병합·중첩 표, 체크박스, 각주·미주, 메모, 머리말·꼬리말, 이미지, OLE 미리보기, 차트, 수식(OMML), 자동 번호·글머리표, 하이퍼링크, 다단
 - **검증**(`--verify`): DOCX 구조, 원본 대비 텍스트·표 좌표·이미지·각주, 해시, (선택) Open XML SDK 스키마 검사
 - **AI pack**: Word 인쇄 출력 기준 PDF, 페이지 PNG, 구조화 JSON, 조회용 SQLite 색인
@@ -169,7 +187,7 @@ python $cli verify-hwpx '.\out.hwpx' --json
 | verify | `--source`, `--json` |
 | convert (HWPX 입력) | `--roundtrip-anchors` |
 | roundtrip | `--template`(필수), `-o/--output`(필수), `--verify`, `--allow-partial`, `--overwrite`, `--json` |
-| docx-to-hwpx | `-o/--output`(필수), `--verify`, `--overwrite`, `--json` |
+| docx-to-hwpx | `-o/--output`(필수), `--verify`, `--overwrite`, `--json`, 글씨체 `--match-source-font`(기본) / `--keep-docx-fonts` / `--target-font 글꼴` |
 | verify-hwpx | `--source-docx`, `--json` |
 
 기본 출력명이 이미 있으면 `_v2`, `_v3`처럼 번호가 붙고, `-o`로 지정한 파일을 교체하려면 `--overwrite`가 필요합니다. 검증에 실패하면 종료 코드가 1이고 결과는 게시되지 않습니다.

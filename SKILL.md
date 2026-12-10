@@ -62,6 +62,7 @@ python $cli verify-hwpx '.\out.hwpx' --json
 - `roundtrip`이 적용하는 변경은 텍스트 채우기, 체크박스(☐/☑), 표 행 추가·안전한 행 삭제, 문단 추가다. 적용할 수 없는 구조 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 원인을 `issues`에 보고한다. 적용 가능한 변경만 반영하려면 `--allow-partial`을 명시한다. 추적 변경(tracked changes)이 남아 있으면 먼저 수락하거나 거부한다. 템플릿은 HWPX여야 한다(HWP 5 양식은 한글에서 HWPX로 저장).
 - 결과가 이미 있으면 `OUTPUT_EXISTS`이며 `--overwrite`로 교체한다. 출력은 새 패키지 검증을 통과한 뒤에만 게시된다.
 - `docx-to-hwpx`(Mode A)는 서식을 원본 양식 없이 새로 구성한다. 장평·자간, 한글·원문자 번호(`가나다`, `①②③`), Wingdings·Symbol 글머리표는 HWPX 속성으로 옮긴다. 무늬 음영(`pct*`)은 단색으로 근사하고, 텍스트상자 같은 Word 전용 객체는 텍스트만 남기거나 생략하며 `warnings`에 기록한다. 이중선 굵기는 단순화될 수 있다. 기존 양식 보존이 중요하면 Mode B(`roundtrip`)를 쓴다.
+- **원본 한글 글씨체 자동 기억·복원**: `convert`는 원본 본문과 표에서 한글 글자 수가 가장 많은 대표 글씨체를 DOCX의 `customXml/hwpFreeSourceFonts.xml`에 기록한다(Word 본문과 서식은 그대로). `docx-to-hwpx`는 Word에서 어떤 글꼴로 편집했든 기본값으로 원본 한글 글씨체로 통일한다(`--match-source-font`와 같음). Word 글꼴을 유지하려면 `--keep-docx-fonts`, 특정 글씨체로 통일하려면 `--target-font '글꼴명'`을 쓴다. 세 옵션은 함께 쓸 수 없다. 기록이 없는 일반 DOCX는 기본값에서 자체 글꼴을 유지한다. 적용 결과는 JSON의 `source_font_restored.font`로 확인한다.
 - `verify-hwpx`는 mimetype, container, manifest, XML, 글꼴·테두리·스타일 참조, 표 격자, BinData, CRC, 암호화 표지를 검사한다. 필드 `ok`와 종료 코드를 함께 확인하고, `--source-docx`로 원본 DOCX와 텍스트를 대조할 수 있다.
 
 ## 실행 환경과 재현 범위

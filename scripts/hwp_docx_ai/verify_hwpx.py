@@ -357,7 +357,12 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
                             sec_count = int(header.get("secCnt")) if header is not None else -1
                         except (ValueError, TypeError):
                             sec_count = -1
-                        if not sections or sequence != ["Contents/header.xml"] + sections or sec_count != len(sections):
+                        # Hancom may include script and other manifest resources in
+                        # the spine. They are not document sections, but every
+                        # spine reference still has to resolve.
+                        document_sequence = [p for p in sequence if p == "Contents/header.xml" or (p and SECTION.fullmatch(p))]
+                        if (None in sequence or not sections or
+                                document_sequence != ["Contents/header.xml"] + sections or sec_count != len(sections)):
                             issue("hpf_manifest_and_spine", "Spine/header section count does not match section parts")
 
                 checks["bindata_parity"] = hpf is not None

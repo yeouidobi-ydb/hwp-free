@@ -3,9 +3,11 @@ from copy import deepcopy
 from xml.etree import ElementTree as ET
 
 if __package__:
+    from .docx_source import repair_nonpositive_grid
     from .hwpx_package import qn
     from .hwpx_write_styles import child, val, integer, w
 else:
+    from docx_source import repair_nonpositive_grid
     from hwpx_package import qn
     from hwpx_write_styles import child, val, integer, w
 
@@ -116,7 +118,8 @@ def _grid(table, diagnostics=None):
     grid = list(table.get("grid", []))
     if not rows: raise ValueError("table has no rows")
     widths = [integer(x) for x in grid]
-    if not widths or any(x <= 0 for x in widths):
+    widths = repair_nonpositive_grid(widths, table.get("part"), diagnostics)
+    if not widths:
         # Solve fixed-width constraints only when every boundary is determined.
         maximum = max((integer(val(child(row.get("trPr"),"gridBefore"))) +
                        sum(max(1, integer(val(child(c.get("tcPr"),"gridSpan")), 1)) for c in row.get("cells",[])) +

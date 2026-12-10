@@ -799,6 +799,11 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
         source=Source(z)
         eng=Engine(source,accept_revisions,roundtrip_anchors)
         eng.convert()
+        if __package__:
+            from .source_fonts import add_to_package
+        else:
+            from source_fonts import add_to_package
+        add_to_package(eng)
         if roundtrip_anchors:
             if __package__:
                 from .hwpx_roundtrip import embed_anchors

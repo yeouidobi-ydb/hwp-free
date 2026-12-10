@@ -466,7 +466,7 @@ class _Writer:
         return self.package.to_bytes(header=self.pool.header(len(sections)))
 
 
-def docx_to_hwpx(input_path, output_path, *, overwrite=False):
+def docx_to_hwpx(input_path, output_path, *, overwrite=False, keep_docx_fonts=False, target_font=None, match_source_font=True):
     """Build, strictly verify and atomically publish a standalone HWPX.
 
     Errors are returned in a JSON-serializable result; failed publication never
@@ -481,9 +481,22 @@ def docx_to_hwpx(input_path, output_path, *, overwrite=False):
             raise ValueError('Input and output must be different files')
         if target.exists() and not overwrite:
             raise FileExistsError('Output already exists: %s' % target)
-        writer = _Writer(read_docx(source))
+        if keep_docx_fonts and target_font:
+            raise ValueError("--keep-docx-fonts and --target-font are mutually exclusive")
+        if target_font is not None and not target_font.strip():
+            raise ValueError("target font must not be empty")
+        if __package__:
+            from .source_fonts import read as read_source_font
+        else:
+            from source_fonts import read as read_source_font
+        document = read_docx(source)
+        remembered_font = read_source_font(document.get("customXml", {}))
+        selected_font = target_font.strip() if target_font else (remembered_font if match_source_font and not keep_docx_fonts else None)
+        document["target_font"] = selected_font
+        writer = _Writer(document)
         data = writer.build()
         result['warnings'] = writer.warnings
+        result['source_font_restored'] = {'font': selected_font, 'source_font': remembered_font, 'character_styles': writer.pool.source_font_restored}
         verification = {}
         def strict_verify(path):
             nonlocal verification

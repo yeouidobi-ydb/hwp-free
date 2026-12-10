@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from hwp_docx_ai.cli import main
+from hwp_docx_ai.hwpx_roundtrip import ITEM
 from hwp_docx_ai.hwpx_package import HWPXPackage, minimal_section, publish_hwpx, qn
 from hwp_docx_ai.verify_hwpx import verify_hwpx
 from lxml import etree as LX
@@ -1290,5 +1291,232 @@ class ModeAPolish(unittest.TestCase):
         self.assertEqual((warning['font'], warning['codes']), ('Wingdings 2', ['U+0050']))
 
 
+
+class SourceFonts(unittest.TestCase):
+    setUp = ConversionTests.setUp
+    invoke = ConversionTests.invoke
+    def test_font_metadata_options_and_word_byte_identity(self):
+        from unittest.mock import patch
+        from hwp_docx_ai.source_fonts import ITEM, read
+        template = self.dir / 'template.hwpx'
+        template_hwpx(template)
+        original, plain = self.dir / 'original.docx', self.dir / 'plain.docx'
+        self.invoke('convert', template, '-o', original)
+        with patch('hwp_docx_ai.source_fonts.add_to_package'):
+            self.invoke('convert', template, '-o', plain)
+        with ZipFile(original) as a, ZipFile(plain) as b:
+            self.assertEqual({n: a.read(n) for n in a.namelist() if n.startswith('word/')},
+                             {n: b.read(n) for n in b.namelist() if n.startswith('word/')})
+            self.assertEqual(read({ITEM: a.read(ITEM)}), 'Arial')
+        edited = self.dir / 'edited.docx'
+        def change(root):
+            for run in root.iter(w('r')):
+                rpr = run.find(w('rPr'))
+                if rpr is None: rpr = LX.Element(w('rPr')); run.insert(0, rpr)
+                fonts = rpr.find(w('rFonts'))
+                if fonts is None: fonts = LX.SubElement(rpr, w('rFonts'))
+                for slot in ('ascii', 'hAnsi', 'eastAsia', 'cs'):
+                    fonts.set(w(slot), '\ub9d1\uc740 \uace0\ub515' if slot == 'eastAsia' else 'Calibri')
+        rewrite(original, edited, change)
+        for option, expected in (((), 'Arial'), (('--keep-docx-fonts',), '\ub9d1\uc740 \uace0\ub515'), (('--target-font', 'HY\uc2e0\uba85\uc870'), 'HY\uc2e0\uba85\uc870')):
+            out = self.dir / (str(len(option)) + ('target' if len(option) == 2 else '') + '.hwpx')
+            result = self.invoke('docx-to-hwpx', edited, '-o', out, *option)
+            head = xmlpart(out, HEAD)
+            faces = {x.get('id'): x.get('face') for x in head.findall('.//hh:fontface[@lang="HANGUL"]/hh:font', NS)}
+            refs = {x.get('id'): x.find('hh:fontRef', NS).get('hangul') for x in head.findall('.//hh:charPr', NS)}
+            section = xmlpart(out, SECTION)
+            used = {faces[refs[r.get('charPrIDRef')]] for r in section.findall('.//hp:run', NS) if any((t.text or '').strip() for t in r.findall('hp:t', NS))}
+            self.assertIn(expected, used)
+            if option != ('--keep-docx-fonts',): self.assertEqual(used, {expected})
+            self.assertEqual(result['source_font_restored']['font'], None if option == ('--keep-docx-fonts',) else expected)
+        no_metadata = self.dir / 'no-metadata.hwpx'
+        self.assertIsNone(self.invoke('docx-to-hwpx', plain, '-o', no_metadata)['source_font_restored']['font'])
+
+    def test_synthetic_hwp5_profile_namespaces_and_restore(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import hwp5_builder
+        from hwp_docx_ai.source_fonts import ITEM, read
+        source, prepared, edited = (self.dir / n for n in ('source.hwp', 'hwp5.docx', 'hwp5-edited.docx'))
+        hwp5_builder.hwp5_file(source, [('\uac00\ub098\ub2e4 \ub77c\ub9c8\ubc14\uc0ac', 0), ('\uc544\uc790\ucc28 \uce74\ud0c0', 0)],
+                               bullets=(), para_shapes=((0, 0),))
+        report = self.invoke('convert', source, '-o', prepared, '--verify')
+        self.assertTrue(report['verification']['ok'])
+        assert_sdk_clean(self, report['verification']['open_xml_sdk'])
+        with ZipFile(prepared) as z:
+            self.assertIn(ITEM, z.namelist())
+            self.assertEqual(read({ITEM: z.read(ITEM)}), 'Test Font')
+            # Rewriting the package parts must keep their default OPC namespaces.
+            for part, namespace in (('[Content_Types].xml', CT), ('_rels/.rels', P)):
+                root = LX.fromstring(z.read(part))
+                self.assertEqual(root.nsmap.get(None), namespace)
+                self.assertTrue(all(isinstance(n.tag, str) and n.tag.startswith('{%s}' % namespace) for n in root))
+        def change(root):
+            for index, run in enumerate(root.iter(w('r'))):
+                rpr = run.find(w('rPr'))
+                if rpr is None: rpr = LX.Element(w('rPr')); run.insert(0, rpr)
+                fonts = rpr.find(w('rFonts'))
+                if fonts is None: fonts = LX.SubElement(rpr, w('rFonts'))
+                for slot in ('ascii', 'hAnsi', 'eastAsia', 'cs'):
+                    fonts.set(w(slot), '\ub9d1\uc740 \uace0\ub515' if index % 2 else 'Calibri')
+        rewrite(prepared, edited, change)
+        out = self.dir / 'hwp5.hwpx'
+        result = self.invoke('docx-to-hwpx', edited, '-o', out, '--verify')
+        self.assertEqual(result['source_font_restored']['font'], 'Test Font')
+        header = xmlpart(out, HEAD)
+        faces = {x.get('id'): x.get('face') for x in header.findall('.//hh:fontface[@lang="HANGUL"]/hh:font', NS)}
+        refs = {x.get('id'): x.find('hh:fontRef', NS).get('hangul') for x in header.findall('.//hh:charPr', NS)}
+        section = xmlpart(out, SECTION)
+        used = {faces[refs[r.get('charPrIDRef')]] for r in section.findall('.//hp:run', NS) if any((t.text or '').strip() for t in r.findall('hp:t', NS))}
+        self.assertEqual(used, {'Test Font'})
+
+    def test_hangul_body_outweighs_english_and_header(self):
+        from types import SimpleNamespace
+        from hwp_docx_ai.source_fonts import hwpx_profile, read, ITEM
+        from io import BytesIO
+        xml = ('<sec xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">'
+               '<hp:run charPrIDRef="0"><hp:t>' + 'A' * 2000 + '</hp:t></hp:run>'
+               '<hp:run charPrIDRef="1"><hp:t>\uac00\ub098\ub2e4</hp:t></hp:run>'
+               '<hp:header><hp:run charPrIDRef="0"><hp:t>' + '\uac00' * 500 + '</hp:t></hp:run></hp:header></sec>')
+        refs = [LX.fromstring(b'<char xmlns:h="urn:hh"><h:fontRef hangul="0"/></char>'), LX.fromstring(b'<char xmlns:h="urn:hh"><h:fontRef hangul="1"/></char>')]
+        buf = BytesIO()
+        with ZipFile(buf, 'w') as z: z.writestr('section.xml', xml)
+        buf.seek(0)
+        with ZipFile(buf) as z:
+            engine = SimpleNamespace(src=SimpleNamespace(sections=['section.xml'], z=z),
+                styles=SimpleNamespace(maps={'charPr': {'0': refs[0], '1': refs[1]}}, faces={'hangul': {'0': 'English', '1': 'Korean'}}), subst={})
+            self.assertEqual(read({ITEM: hwpx_profile(engine)}), 'Korean')
+
+    def test_anchored_new_and_legacy_metadata_projections(self):
+        from unittest.mock import patch
+        template = self.dir / 'template.hwpx'
+        template_hwpx(template)
+        for legacy in (False, True):
+            docx = self.dir / ('legacy.docx' if legacy else 'new.docx')
+            if legacy:
+                with patch('hwp_docx_ai.source_fonts.add_to_package'):
+                    self.invoke('convert', template, '--roundtrip-anchors', '-o', docx)
+            else:
+                self.invoke('convert', template, '--roundtrip-anchors', '-o', docx)
+            self.invoke('roundtrip', docx, '--template', template, '-o', docx.with_suffix('.hwpx'))
+
+
+class StylesGridFooter(unittest.TestCase):
+    setUp = ConversionTests.setUp
+    invoke = ConversionTests.invoke
+
+    def test_border_styles_and_approximations(self):
+        from hwp_docx_ai.hwpx_write_styles import StylePool
+        document = {'sections': [], 'diagnostics': []}
+        pool = StylePool(document)
+        styles = {'thinThickSmallGap': 'SLIM_THICK', 'thickThinSmallGap': 'THICK_SLIM',
+                  'thinThickThinSmallGap': 'SLIM_THICK_SLIM', 'doubleWave': 'DOUBLE_WAVE',
+                  'thinThickMediumGap': 'SLIM_THICK', 'thickThinLargeGap': 'THICK_SLIM',
+                  'triple': 'SLIM_THICK_SLIM', 'unexpectedBorder': 'SOLID'}
+        for style, expected in styles.items():
+            with self.subTest(style=style):
+                borders = ET.Element(w('tblBorders'))
+                ET.SubElement(borders, w('left'), {w('val'): style})
+                ident = pool.border_id(borders)
+                node = next(x for x in pool.refs.find(qn('hh', 'borderFills')) if x.get('id') == ident)
+                self.assertEqual(node.find(qn('hh', 'leftBorder')).get('type'), expected)
+        warnings = {d.get('source_style') for d in document['diagnostics'] if d.get('feature') == 'border_style'}
+        self.assertEqual(warnings, {'thinThickMediumGap', 'thickThinLargeGap', 'triple', 'unexpectedBorder'})
+        borders = ET.Element(w('tblBorders'))
+        ET.SubElement(borders, w('tr2bl'), {w('val'): 'unknownDiagonal'})
+        pool.border_id(borders)
+        self.assertTrue(any(d.get('source_style') == 'unknownDiagonal' for d in document['diagnostics']))
+
+    def test_nonpositive_grid_preserves_total_when_possible(self):
+        from hwp_docx_ai.hwpx_write_tables import _grid
+        def table(widths):
+            return {'grid': widths, 'part': 'word/document.xml',
+                    'rows': [{'cells': [{'tcPr': None, 'blocks': []} for _ in widths]}]}
+        for source, expected in [([10, 0, 5], [9, 1, 5]), ([0, -4], [1, 1]), ([2, 0, 0], [1, 1, 1])]:
+            with self.subTest(source=source):
+                diagnostics = []
+                result, _ = _grid(table(source), diagnostics)
+                self.assertEqual(result, expected)
+                self.assertEqual(diagnostics[0]['source_grid'], source)
+                self.assertEqual(diagnostics[0]['resolved_grid'], expected)
+        diagnostics = []
+        self.assertEqual(_grid(table([10, 5]), diagnostics)[0], [10, 5])
+        self.assertEqual(diagnostics, [])
+
+    def test_footer_literal_text_surrounds_page_field(self):
+        original, source, hwpx, result = (self.dir / n for n in
+                                          ('base.docx', 'source.docx', 'out.hwpx', 'out.docx'))
+        source_docx(original)
+        def edit(root):
+            root[:] = []
+            p = LX.SubElement(root, w('p'))
+            run = LX.SubElement(p, w('r'))
+            text = LX.SubElement(run, w('t'))
+            text.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+            text.text = '- '
+            LX.SubElement(p, w('fldSimple'), {w('instr'): ' PAGE '})
+            run = LX.SubElement(p, w('r'))
+            text = LX.SubElement(run, w('t'))
+            text.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+            text.text = ' -'
+        rewrite(original, source, edit, part='word/footer1.xml')
+        self.invoke('docx-to-hwpx', source, '-o', hwpx, '--verify')
+        self.invoke('convert', hwpx, '-o', result, '--verify')
+        with ZipFile(result) as z:
+            footer = LX.fromstring(z.read('word/footer1.xml'))
+        events = []
+        for node in footer.iter():
+            if node.tag == w('fldSimple'):
+                events.append(('field', (node.get(w('instr')) or '').strip()))
+            elif node.tag == w('t') and not any(a.tag == w('fldSimple') for a in node.iterancestors()):
+                value = node.text or ''
+                if events and events[-1][0] == 'text':
+                    events[-1] = ('text', events[-1][1] + value)
+                else:
+                    events.append(('text', value))
+        self.assertEqual(events, [('text', '- '), ('field', 'PAGE'), ('text', ' -')])
+
+
+
+from hwp_docx_ai.hwpx_roundtrip import _bookmarks, embed_anchors, _hash
+from hwp_docx_ai.converter_hwpx import Engine
+from hwp_docx_ai.hwpx_xml import Source
+
+class AnchorFixTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='anchor_fix_'); self.addCleanup(tmp.cleanup); self.dir = Path(tmp.name)
+    def invoke(self, *args, code=0):
+        output = StringIO()
+        with redirect_stdout(output): actual = main([str(a) for a in args] + ['--json'])
+        self.assertEqual(actual, code, output.getvalue()); return json.loads(output.getvalue())
+    def test_nested_shape_bookmark_belongs_only_to_inner_paragraph(self):
+        root=LX.Element(w('document')); body=LX.SubElement(root,w('body')); outer=LX.SubElement(body,w('p'))
+        run=LX.SubElement(outer,w('r')); box=LX.SubElement(run,w('txbxContent')); inner=LX.SubElement(box,w('p'))
+        LX.SubElement(inner,w('bookmarkStart'),{w('name'):'DbINNER',w('id'):'1'})
+        LX.SubElement(inner,w('bookmarkEnd'),{w('id'):'1'})
+        self.assertEqual(_bookmarks(root),{'DbINNER':[inner]})
+        LX.SubElement(outer,w('bookmarkStart'),{w('name'):'DbOUTER',w('id'):'2'})
+        self.assertEqual(_bookmarks(root),{'DbOUTER':[outer], 'DbINNER':[inner]})
+    def test_empty_text_with_column_control_roundtrips_without_losing_control(self):
+        base,source,prepared,edited,out=(self.dir/n for n in ('base.hwpx','source.hwpx','prepared.docx','edited.docx','out.hwpx'))
+        template_hwpx(base); hp='{http://www.hancom.co.kr/hwpml/2011/paragraph}'
+        def add_control(root):
+            p=next(root.iter(hp+'tc')).find('.//'+hp+'p'); run=p.find(hp+'run'); run.find(hp+'t').text=None
+            ctrl=LX.Element(hp+'ctrl'); LX.SubElement(ctrl,hp+'colPr',id='',type='NEWSPAPER',layout='LEFT',colCount='1',sameSz='1',sameGap='0')
+            ctrlrun=LX.Element(hp+'run',charPrIDRef='0'); ctrlrun.append(ctrl); p.insert(0,ctrlrun)
+        rewrite(base,source,add_control,part=SECTION)
+        # Public manifests emitted before editable empty slots remain valid.
+        old_public=self.dir/'old-public.docx'
+        with ZipFile(source) as z:
+            engine=Engine(Source(z),True,True); engine.convert()
+            embed_anchors(engine,_hash(source.read_bytes()),old_projection=True); engine.pkg.save(old_public)
+        self.assertTrue(self.invoke('roundtrip',old_public,'--template',source,'-o',self.dir/'old-public.hwpx','--verify')['ok'])
+        self.invoke('convert',source,'--roundtrip-anchors','-o',prepared)
+        def edit(root):
+            p=next(root.iter(w('tc'))).find('.//'+w('p'))
+            self.assertIsNotNone(p.find(w('bookmarkStart'))); t=p.find('.//'+w('t')); self.assertIsNotNone(t); t.text='Inserted'
+        rewrite(prepared,edited,edit)
+        result=self.invoke('roundtrip',edited,'--template',source,'-o',out,'--verify'); self.assertTrue(result['verification']['ok'])
+        p=next(xmlpart(out,SECTION).iter(hp+'tc')).find('.//'+hp+'p')
+        self.assertEqual(p.find('.//'+hp+'t').text,'Inserted'); self.assertIsNotNone(p.find('.//'+hp+'colPr'))
 if __name__ == '__main__':
     unittest.main()

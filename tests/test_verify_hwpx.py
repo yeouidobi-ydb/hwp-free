@@ -136,6 +136,21 @@ class SyntheticVerifierTests(unittest.TestCase):
     def test_independent_positive_all_checks(self):
         self.check(independent_parts())
 
+    def test_spine_allows_resolved_non_section_resources(self):
+        parts = independent_parts()
+        parts['Scripts/header.js'] = b'// script'
+        parts['Scripts/source.js'] = b'// source'
+        def add_scripts(root):
+            manifest = root.find(q(OPF, 'manifest'))
+            spine = root.find(q(OPF, 'spine'))
+            for ident, path in [('headersc', 'Scripts/header.js'), ('sourcesc', 'Scripts/source.js')]:
+                ET.SubElement(manifest, q(OPF, 'item'), id=ident, href=path)
+                ET.SubElement(spine, q(OPF, 'itemref'), idref=ident)
+        edit_xml(parts, CONTENT, add_scripts)
+        self.check(parts)
+        edit_xml(parts, CONTENT, lambda r: ET.SubElement(r.find(q(OPF, 'spine')), q(OPF, 'itemref'), idref='missing'))
+        self.check(parts, 'hpf_manifest_and_spine')
+
     def test_new_packages_must_meet_section_rules_under_both_modes(self):
         parts = independent_parts()
         write_zip(self.path, parts)

@@ -42,6 +42,32 @@ def tbl(content):
 
 
 class HwpxRevisionsAndCharts(unittest.TestCase):
+    def test_replaced_page_number_and_explicit_footer_are_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/'source.hwpx'; out=Path(tmp)/'result.docx'; wrong=Path(tmp)/'wrong.docx'
+            # A later pageNum replaces only the earlier generated paragraph;
+            # a real footer story between them remains in the Word output.
+            body=para('<ctrl><pageNum pos="BOTTOM_CENTER" sideChar="-"/></ctrl>')
+            body+=para('<ctrl><footer applyPageType="BOTH"><subList>'+para('<t>literal-</t>')+'</subList></footer></ctrl>')
+            body+=para('<ctrl><pageNum pos="BOTTOM_CENTER" sideChar="*"/></ctrl>')
+            package(src,body)
+            convert_to_docx(src,out)
+            self.assertEqual(source_model(src)[3]['footer'],'literal-**')
+            self.assertEqual(read_doc(out)[2]['footer'],'literal-**')
+            self.assertTrue(verify(out,src)['checks']['accepted_footer_text'])
+            with ZipFile(out) as before, ZipFile(wrong,'w') as after:
+                for entry in before.infolist():
+                    data=before.read(entry.filename)
+                    if entry.filename=='word/footer1.xml':
+                        root=xml(data)
+                        decorations=root.xpath('./w:p[w:fldSimple]/w:r/w:t',namespaces=NS)
+                        self.assertEqual([n.text for n in decorations],['*','*'])
+                        decorations[1].text='-'
+                        from lxml import etree
+                        data=etree.tostring(root,encoding='utf-8',xml_declaration=True)
+                    after.writestr(entry,data)
+            self.assertFalse(verify(wrong,src)['checks']['accepted_footer_text'])
+
     def test_deleted_objects_and_nested_ranges(self):
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/"source.hwpx";out=Path(tmp)/"result.docx"

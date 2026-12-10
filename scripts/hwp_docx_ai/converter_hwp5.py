@@ -95,6 +95,8 @@ class Engine:
     def __init__(self,source,report):
         self.source=source
         self.info=source.info
+        self.source_font_counts = {}
+        self.source_font_fallback_counts = {}
         self.report=report
         self.stats=report["stats"]
         self.doc=Document()
@@ -647,6 +649,18 @@ class Engine:
         divide=node.data[11]
         cs0=next((hw.u32(c.data,4) for c in node.children if c.tag==0x44 and len(c.data)>=8),0)
         items=list(hw.layout_tokens(node,idx<len(self.info.paras) and self.info.paras[idx]["heading"]))
+        if __package__:
+            from .source_fonts import weight
+        else:
+            from source_fonts import weight
+        for kind, value, char_index in items:
+            if kind == "text" and char_index < len(self.info.chars) and (parent is self.body or self.body in parent.iterancestors()):
+                face_index = self.info.chars[char_index]["face"][0]
+                names = self.info.fonts[0]
+                if face_index < len(names) and names[face_index]:
+                    name = names[face_index]
+                    self.source_font_counts[name] = self.source_font_counts.get(name, 0) + weight(value)
+                    self.source_font_fallback_counts[name] = self.source_font_fallback_counts.get(name, 0) + sum(not c.isspace() for c in value)
         body=parent is self.body
         if body:
             # Section controls sometimes follow the column marker in the same PARA_TEXT.
@@ -1141,6 +1155,12 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
         with tempfile.NamedTemporaryFile(dir=out.parent,prefix="."+out.name+".",suffix=".tmp",delete=False) as f:
             tmp=Path(f.name)
         engine.save(tmp)
+        if __package__:
+            from .source_fonts import embed
+        else:
+            from source_fonts import embed
+        counts = engine.source_font_counts if any(engine.source_font_counts.values()) else engine.source_font_fallback_counts
+        embed(tmp, counts, report["font_substitutions"])
         if strict and any(item["severity"]!="info" for item in report["issues"]):
             raise ValueError("Strict conversion: "+str([i for i in report["issues"] if i["severity"]!="info"][:3]))
         with ZipFile(tmp) as z:

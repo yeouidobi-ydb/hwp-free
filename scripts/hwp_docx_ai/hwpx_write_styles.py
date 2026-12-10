@@ -53,6 +53,8 @@ def paragraph_run(block):
 class StylePool:
     def __init__(self, document):
         self.document = document
+        self.target_font = document.get("target_font")
+        self.source_font_restored = 0
         self.diagnostics = document.setdefault("diagnostics", [])
         self.root = ET.fromstring(_header(1))
         self.refs = self.root.find(qn("hh", "refList"))
@@ -103,12 +105,17 @@ class StylePool:
         ident = str(len(pool)) if self.chars else "0"
         node = pool[0] if not self.chars else deepcopy(pool[0])
         node.set("id", ident)
+        if self.target_font:
+            refs = node.find(qn("hh", "fontRef"))
+            for slot in SLOTS: refs.set(slot, self._font(slot, self.target_font))
+            self.source_font_restored += 1
         if rPr is not None:
             fonts = child(rPr, "rFonts")
             latin = val(fonts, "ascii", val(fonts, "hAnsi", "Arial"))
             east = val(fonts, "eastAsia", latin)
             refs = node.find(qn("hh", "fontRef"))
-            for slot in SLOTS: refs.set(slot, self._font(slot, east if slot in ("hangul", "hanja", "japanese") else latin))
+            if not self.target_font:
+                for slot in SLOTS: refs.set(slot, self._font(slot, east if slot in ("hangul", "hanja", "japanese") else latin))
             size = integer(val(child(rPr, "sz")), 20)
             node.set("height", str(max(1, size * 50)))
             width = child(rPr, "w")
@@ -281,6 +288,20 @@ class StylePool:
         if not any(k): self.borders[k] = "1"; return "1"
         ident = str(len(pool)+1); node = deepcopy(pool[0]); node.set("id",ident)
         mapping = {"single":"SOLID", "dashed":"DASH", "dotted":"DOT", "double":"DOUBLE_SLIM", "dotDash":"DASH_DOT", "dotDotDash":"DASH_DOT_DOT", "wave":"WAVE"}
+        mapping.update({"thinThickSmallGap": "SLIM_THICK", "thickThinSmallGap": "THICK_SLIM",
+                        "thinThickThinSmallGap": "SLIM_THICK_SLIM", "doubleWave": "DOUBLE_WAVE"})
+        approximations = {"thinThickMediumGap": "SLIM_THICK", "thinThickLargeGap": "SLIM_THICK",
+                          "thickThinMediumGap": "THICK_SLIM", "thickThinLargeGap": "THICK_SLIM",
+                          "thinThickThinMediumGap": "SLIM_THICK_SLIM", "thinThickThinLargeGap": "SLIM_THICK_SLIM",
+                          "triple": "SLIM_THICK_SLIM"}
+        def border_type_for(value):
+            result = mapping.get(value, approximations.get(value))
+            if result is None and value not in ("nil", "none"):
+                result = "SOLID"
+            if value in approximations or (value not in mapping and value not in ("nil", "none")):
+                self._diagnostic({"kind": "degraded_word_feature", "feature": "border_style",
+                                  "source_style": value, "resolution": result})
+            return result or "NONE"
         widths = (0.1,0.12,0.15,0.2,0.25,0.3,0.4,0.5,0.6,0.7,1.0,1.5,2.0,3.0,4.0,5.0)
         for side in ("left","right","top","bottom"):
             e = child(borders,side)
@@ -288,9 +309,7 @@ class StylePool:
             out = node.find(qn("hh",side+"Border"))
             if e is not None:
                 border_type = val(e,default="none")
-                if border_type not in mapping and border_type not in ("nil", "none"):
-                    raise ValueError("unsupported border type %s" % border_type)
-                out.set("type",mapping.get(border_type,"NONE")); out.set("color",rgb(val(e,"color")))
+                out.set("type",border_type_for(border_type)); out.set("color",rgb(val(e,"color")))
                 mm = integer(val(e,"sz"), 4)*25.4/576
                 out.set("width", "%s mm" % min(widths,key=lambda x:abs(x-mm)))
         diagonals = [(side, child(borders,side)) for side in ("tr2bl", "tl2br")]
@@ -299,8 +318,7 @@ class StylePool:
             signatures = {(val(e,default="none"), val(e,"sz","4"), val(e,"color","auto")) for _, e in diagonals}
             if len(signatures) != 1: raise ValueError("diagonal borders with different styles cannot be represented")
             typ, size, color = next(iter(signatures))
-            if typ not in mapping: raise ValueError("unsupported diagonal border type %s" % typ)
-            diagonal = node.find(qn("hh", "diagonal")); diagonal.set("type",mapping[typ]); diagonal.set("color",rgb(color))
+            diagonal = node.find(qn("hh", "diagonal")); diagonal.set("type",border_type_for(typ)); diagonal.set("color",rgb(color))
             diagonal.set("width", "%s mm" % min(widths,key=lambda x:abs(x-integer(size,4)*25.4/576)))
             for side, _ in diagonals:
                 node.find(qn("hh", "slash" if side == "tr2bl" else "backSlash")).set("type", "CENTER")
