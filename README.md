@@ -1,17 +1,19 @@
 # hwp-free
 
-한컴 HWP 5(`.hwp`)와 HWPX(`.hwpx`) 문서를 한글 프로그램 없이 편집 가능한 Word(`.docx`)로 변환합니다. 채워 넣은 DOCX를 다시 HWPX로 되돌릴 수 있고, AI 에이전트가 쪽 번호와 표 셀 단위로 내용을 읽도록 `ai-pack` / `read-page`를 제공합니다. 파이썬 CLI이며 AI 에이전트 스킬로도 쓸 수 있습니다.
+한국의 공공·업무 문서는 아직 대부분 `.hwp`·`.hwpx`로 오갑니다. 한글 프로그램이 없으면 열기 어렵고, 다른 변환기를 거치면 병합 표와 표 안의 표가 깨지기 쉽습니다. AI 에이전트는 이 파일을 그대로 읽지 못하고, 텍스트만 뽑아 넣으면 병합 셀의 행·열 관계가 풀려 숫자가 엉뚱한 칸에 붙습니다. 체크박스(☐/☑)와 한컴 전용 특수기호는 네모 칸이나 빈 글자로 바뀝니다.
+
+hwp-free는 한컴 HWP 5(`.hwp`)와 HWPX(`.hwpx`) 문서를 한글 프로그램 없이 편집 가능한 Word(`.docx`)로 변환합니다. 채워 넣은 DOCX를 다시 HWPX로 되돌릴 수 있고, AI 에이전트가 쪽 번호와 표 셀 단위로 내용을 읽도록 `ai-pack` / `read-page`를 제공합니다. 파이썬 CLI이며 AI 에이전트 스킬로도 쓸 수 있습니다.
 
 <https://github.com/yeouidobi-ydb/hwp-free> · License: [BSL 1.1](LICENSE) (개인·교육·연구·내부 업무 무료, 2030-12-09에 Apache-2.0으로 전환)
 
 ## 기능
 
-- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성·검증과 HWPX 역변환의 입력으로 씁니다.
+- **입력**: HWP 5 바이너리, HWPX. DOCX는 AI pack 생성·검증과 HWPX 변환의 입력으로 씁니다.
 - **보존 요소**: 가로·세로 병합 셀과 중첩 표, 각주·미주(Word 각주), 메모(Word 메모), 머리말·꼬리말, 이미지, 삽입 개체(OLE)의 미리보기 그림, 차트(Word 차트), 수식(OMML), 자동 번호·글머리표, 하이퍼링크, 다단
 - **기호**: 양식 체크박스는 ☐/☑ 문자로, 한컴 사용자 정의 영역(PUA) 기호는 표준 유니코드로 바꿉니다.
 - **검증**(`--verify`): 원본을 다시 읽어 텍스트·표 좌표·이미지·각주·번호를 대조하고 DOCX 구조와 해시를 검사합니다. Open XML SDK 스키마 검사는 선택입니다. 실패하면 결과를 내보내지 않습니다.
 - **AI pack**: Word 인쇄 출력 기준 PDF, 페이지 PNG, 구조화 JSON, 조회용 SQLite 색인
-- **역변환**: `roundtrip`(원본 양식 유지), `docx-to-hwpx`(일반 DOCX), `verify-hwpx`(HWPX 무결성 검사)
+- **Word → 한글(HWPX)**: `roundtrip`(원본 양식 유지), `docx-to-hwpx`(일반 DOCX), `verify-hwpx`(HWPX 무결성 검사)
 - **변환 전 거부**: 암호화·배포용 보호 HWP/HWPX와 HWPML 2.x 단일 XML 파일은 변환 전에 거부합니다. 압축 해제 크기, XML 깊이, 처리 시간에도 상한이 있습니다.
 
 ## 요구 사항
@@ -72,7 +74,7 @@ python $cli read-page '.\pack' --block <블록ID> --start 0 --count 12 --json
 python $cli verify '.\pack' --source '.\sample.hwp' --json
 ```
 
-DOCX → HWPX 명령은 [아래](#docx--hwpx-역변환)에 있습니다.
+DOCX → HWPX 명령은 [아래](#worddocx--한글hwpx)에 있습니다.
 
 주요 플래그 (`--help`로 전체 확인)
 
@@ -104,7 +106,7 @@ DOCX → HWPX 명령은 [아래](#docx--hwpx-역변환)에 있습니다.
 
 읽기 규약은 [references/AI_VIEW_SCHEMA.md](references/AI_VIEW_SCHEMA.md), HWP 5 검증 범위는 [references/HWP5_SPEC_SUMMARY.md](references/HWP5_SPEC_SUMMARY.md)에 있습니다.
 
-## DOCX → HWPX 역변환
+## Word(DOCX) → 한글(HWPX)
 
 Word 프로그램 없이 동작합니다.
 
@@ -120,14 +122,14 @@ python $cli convert '.\template.hwpx' --roundtrip-anchors -o '.\edit.docx'
 
 # 2. edit.docx를 Word나 AI로 채운다
 
-# 3. 원본 HWPX를 템플릿으로 역변환하고 검증
+# 3. 채운 내용을 원본 HWPX 양식에 반영하고 검증
 python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx' --verify
 ```
 
 - 반영하는 변경: 텍스트 채우기, 체크박스(☐/☑) 선택, 표 행 추가와 안전한 행 삭제, 문단 추가. 서명란은 텍스트로 채웁니다.
 - 원본 HWPX 패키지를 템플릿으로 쓰므로 서식과 표 테두리가 유지됩니다. 아무것도 바꾸지 않으면 원본과 바이트 단위로 같습니다.
 - 안전하게 반영할 수 없는 구조 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 원인을 보고합니다. 반영 가능한 부분만 적용하려면 `--allow-partial`을 줍니다.
-- Word의 변경 내용 추적 기록이 남아 있거나(`TRACKED_CHANGES_PRESENT`) 편집 중 책갈피가 사라지면(`ANCHORS_LOST`) 역변환하지 않습니다.
+- Word의 변경 내용 추적 기록이 남아 있거나(`TRACKED_CHANGES_PRESENT`) 편집 중 책갈피가 사라지면(`ANCHORS_LOST`) HWPX를 만들지 않고 멈춥니다.
 - 템플릿은 HWPX여야 합니다. `.hwp` 양식은 한글에서 HWPX로 저장한 뒤 씁니다.
 - 편집할 때는 문단을 지우고 새로 만들지 말고 있는 글자(run)를 그 자리에서 고칩니다. 책갈피(`w:bookmarkStart`/`w:bookmarkEnd`)는 지우거나 옮기거나 복제하지 않습니다.
 

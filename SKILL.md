@@ -49,7 +49,7 @@ Word 인쇄 출력은 필요 없다. 아래 명령은 모두 Word를 실행하�
 # 1. 양식(HWPX)을 앵커가 심어진 편집용 DOCX로 변환
 python $cli convert '.\template.hwpx' --roundtrip-anchors -o '.\edit.docx'
 # 2. Word 또는 AI가 edit.docx를 채운다
-# 3. 원본 양식 그대로 HWPX로 역변환하고 무결성 검증
+# 3. 채운 내용을 원본 HWPX 양식에 반영하고 무결성 검증
 python $cli roundtrip '.\edit.docx' --template '.\template.hwpx' -o '.\out.hwpx' --verify
 # 범용 DOCX를 새 HWPX로 변환 (Mode A)
 python $cli docx-to-hwpx '.\input.docx' -o '.\out.hwpx' --verify
