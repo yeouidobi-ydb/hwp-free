@@ -60,11 +60,17 @@ def embed(path, counts, substitutions):
         Path(name).unlink(missing_ok=True)
 
 def read(parts):
-    data = parts.get(ITEM)
-    if not data:
+    if __package__:
+        from .roundtrip_opc import custom_roots, parse
+    else:
+        from roundtrip_opc import custom_roots, parse
+    matches = custom_roots(parts, "{%s}sourceFonts" % NS)
+    if len(matches) > 1:
+        raise ValueError("Ambiguous source font metadata")
+    if not matches:
         return None
     try:
-        root = ET.fromstring(data)
+        root = parse(parts[matches[0]])
         name = root.get("dominant", "").strip()
         return name if root.tag == "{%s}sourceFonts" % NS and root.get("version") == "1" and name else None
     except (ET.ParseError, ValueError):

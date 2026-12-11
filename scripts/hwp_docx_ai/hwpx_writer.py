@@ -35,6 +35,16 @@ def _child(parent, prefix, name, **attrs):
     return ET.SubElement(parent, qn(prefix, name), {k: str(v) for k, v in attrs.items()})
 
 
+# docx_source rich_objects item kinds, written by _Writer._rich_item.
+_RICH_KINDS = ('link_start', 'link_end', 'memo_start', 'memo_end', 'textbox', 'chart')
+
+
+def _std_copy(element):
+    """An ElementTree copy of an lxml element (hwpx_rt_formatting builds lxml)."""
+    from lxml import etree as LET
+    return ET.fromstring(LET.tostring(element, encoding='utf-8'))
+
+
 def _attr(element, name, default=None):
     if element is None:
         return default
@@ -163,6 +173,12 @@ class _Writer:
         self.paragraph_id = 0
         self.picture_id = 0
         self.table_depth = 0
+        # Stage F4 objects (docx_source rich_objects): one field id counter for
+        # hyperlinks and memos, and the fieldEnd controls still open.
+        self.field_id = 0
+        self.open_links = []
+        self.open_memos = {}
+        self.memo_number = 0
 
     def _section_properties(self, section):
         skeleton = ET.fromstring(minimal_section())
@@ -390,8 +406,88 @@ class _Writer:
                 ctrl = _child(run, 'hp', 'ctrl')
                 note = _child(ctrl, 'hp', 'footNote' if kind == 'footnote' else 'endNote', number=note_id)
                 self._story(note, notes[note_id])
+            elif kind in _RICH_KINDS:
+                text = None
+                self._rich_item(run, item)
             else:
                 raise ValueError('Unsupported DOCX run item: %s' % kind)
+
+    def _rich_item(self, run, item):
+        """Stage F4 items (links, memos, text boxes, charts); failures become diagnostics."""
+        kind = item.get('kind')
+        if kind == 'link_start':
+            try:
+                if __package__:
+                    from .hwpx_rt_formatting import build_hyperlink_runs
+                else:
+                    from hwpx_rt_formatting import build_hyperlink_runs
+                self.field_id += 1
+                begin, _, end = build_hyperlink_runs(item.get('url'), 'link', run.get('charPrIDRef', '0'),
+                                                     field_id=self.field_id)
+            except (ImportError, ValueError) as exc:
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'hyperlink',
+                                      'url': item.get('url'), 'detail': str(exc), 'fallback': 'text'})
+                self.open_links.append(None)
+                return
+            run.append(_std_copy(begin[0]))
+            self.open_links.append(_std_copy(end[0]))
+        elif kind == 'link_end':
+            end = self.open_links.pop() if self.open_links else None
+            if end is not None:
+                run.append(end)
+        elif kind == 'memo_start':
+            ident = str(item.get('id'))
+            comment = (self.doc.get('comments') or {}).get(ident)
+            if comment is None or ident in self.open_memos:
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment', 'id': ident,
+                                      'detail': 'comment body is missing or repeated'})
+                return
+            if __package__:
+                from .hwpx_rt_notes import memo_ctrls
+            else:
+                from hwpx_rt_notes import memo_ctrls
+            self.field_id += 1
+            self.memo_number += 1
+            try:
+                begin, end = memo_ctrls(self, self.field_id, self.memo_number, comment.get('author'),
+                                        comment.get('blocks'), comment.get('date'))
+            except (ValueError, KeyError, TypeError) as exc:
+                self.memo_number -= 1
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment', 'id': ident,
+                                      'detail': str(exc)})
+                return
+            run.append(begin)
+            self.open_memos[ident] = end
+            if comment.get('done'):
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment_done_state',
+                                      'reason': 'MEMO_DONE_STATE_NOT_APPLIED', 'id': ident})
+        elif kind == 'memo_end':
+            end = self.open_memos.pop(str(item.get('id')), None)
+            if end is not None:
+                run.append(end)
+        elif kind == 'textbox':
+            if __package__:
+                from .hwpx_rt_shapes import textbox_rect, textbox_text_items
+            else:
+                from hwpx_rt_shapes import textbox_rect, textbox_text_items
+            self.picture_id += 1
+            try:
+                run.append(textbox_rect(self, item, self.picture_id))
+            except (ValueError, TypeError) as exc:
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'textbox',
+                                      'detail': str(exc), 'textbox_text_preserved': True})
+                self._items(run, textbox_text_items(item.get('blocks')))
+        elif kind == 'chart':
+            if __package__:
+                from .hwpx_rt_charts import register_chart
+            else:
+                from hwpx_rt_charts import register_chart
+            from lxml import etree as LET
+            try:
+                register_chart(self, run, item)
+            except (ValueError, KeyError, LET.XMLSyntaxError) as exc:
+                self.warnings.append({'kind': 'unsupported_word_object_skipped', 'feature': 'chart',
+                                      'part': item.get('part'), 'detail': str(exc)})
 
     def _paragraph(self, parent, block, first=False, section=None):
         ppr = block.get('pPr')
@@ -446,7 +542,8 @@ class _Writer:
                 run = _child(para, 'hp', 'run', charPrIDRef=self.pool.char_id(None))
                 self.table_depth += 1
                 try:
-                    write_table(run, block, self.pool, self.write_blocks)
+                    # The host paragraph carries an inline table's alignment and indent (F2).
+                    write_table(run, block, self.pool, self.write_blocks, host=para)
                 finally:
                     self.table_depth -= 1
             else:
@@ -463,6 +560,10 @@ class _Writer:
                 self._paragraph(root, {'kind': 'p', 'pPr': None, 'runs': []}, first=True, section=section)
             self.write_blocks(root, blocks)
             self.package.register_section(root, index=0 if index == 0 else None)
+        if self.open_links or self.open_memos:
+            self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'unclosed_field_range',
+                                  'links': len([x for x in self.open_links if x is not None]),
+                                  'comments': sorted(self.open_memos)})
         return self.package.to_bytes(header=self.pool.header(len(sections)))
 
 

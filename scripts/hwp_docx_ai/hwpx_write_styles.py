@@ -7,10 +7,14 @@ if __package__:
     from .hwpx_package import _header, _xml, qn
     from .font_metrics import resolve_face, win_span
     from .pua_map import symbol_font_glyphs
+    from .hwpx_rt_formatting import (HIGHLIGHTS, HWPUNIT_CHAR_NS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES,
+                                     VERT_ALIGNS, shading_color, tab_representable, word_tab_stops)
 else:
     from hwpx_package import _header, _xml, qn
     from font_metrics import resolve_face, win_span
     from pua_map import symbol_font_glyphs
+    from hwpx_rt_formatting import (HIGHLIGHTS, HWPUNIT_CHAR_NS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES,
+                                    VERT_ALIGNS, shading_color, tab_representable, word_tab_stops)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 SLOTS = ("hangul", "latin", "hanja", "japanese", "other", "symbol", "user")
@@ -60,6 +64,7 @@ class StylePool:
         self.refs = self.root.find(qn("hh", "refList"))
         self.fonts = {s: {"Arial": "0"} for s in SLOTS}
         self.chars, self.paras, self.borders, self.styles = {}, {}, {}, {}
+        self.tabs, self.tab_semantics = {}, {}
         self.char_semantics, self.para_semantics, self.border_semantics = {}, {}, {}
         self.number_refs = {}
         self.char_id(None); self.para_id(None); self.style_id(None)
@@ -139,6 +144,40 @@ class StylePool:
             u = child(rPr, "u")
             underline.set("type", "BOTTOM" if u is not None and val(u, default="single") not in ("none", "0") else "NONE")
             underline.set("color", rgb(val(u, "color"), node.get("textColor")) if underline.get("type") != "NONE" else "#000000")
+            if underline.get("type") != "NONE":
+                underline.set("shape", UNDERLINE_SHAPES.get(val(u, default="single"), "SOLID"))
+            # Stage F1: the forward converter writes these from charPr; keep them symmetric.
+            if enabled(child(rPr, "strike")) or enabled(child(rPr, "dstrike")):
+                strike = node.find(qn("hh", "strikeout"))
+                strike.set("shape", "CONTINUOUS"); strike.set("color", node.get("textColor"))
+            mark = VERT_ALIGNS.get(val(child(rPr, "vertAlign"), default="baseline"))
+            if mark:
+                node.append(ET.Element(qn("hh", mark)))
+            shade = HIGHLIGHTS.get(val(child(rPr, "highlight"), default="none"))
+            shd = child(rPr, "shd")
+            if shade is None and shd is not None:
+                shade, coverage, approximated = shading_color(val(shd, default="clear"), val(shd, "fill"), val(shd, "color"))
+                if shade and approximated:
+                    self._diagnostic({"kind": "approximated_shading_pattern", "pattern": val(shd),
+                                      "foreground": val(shd, "color"), "background": val(shd, "fill"),
+                                      "coverage_percent": coverage})
+            if shade:
+                node.set("shadeColor", shade)
+            position = child(rPr, "position")
+            if position is not None:
+                # Forward: w:position = height * offset / 5000 half-points (height = half-points * 50).
+                offset = round(integer(val(position)) * 100 / max(1, size))
+                if not -100 <= offset <= 100:
+                    self._diagnostic({"kind": "degraded_word_feature", "feature": "position",
+                                      "source_value": val(position), "resolution": "clamped to +/-100%"})
+                    offset = max(-100, min(100, offset))
+                for slot in SLOTS: node.find(qn("hh", "offset")).set(slot, str(offset))
+            box = child(rPr, "bdr")
+            if box is not None and val(box, default="none") not in ("nil", "none"):
+                sides = ET.Element(w("pBdr"))
+                for side in ("top", "left", "bottom", "right"):
+                    copy = deepcopy(box); copy.tag = w(side); sides.append(copy)
+                node.set("borderFillIDRef", self.border_id(sides))
         semantic = _semantic(node)
         if semantic in self.char_semantics:
             ident = self.char_semantics[semantic]
@@ -263,6 +302,9 @@ class StylePool:
             borders, shading = child(pPr, "pBdr"), child(pPr, "shd")
             if borders is not None or shading is not None:
                 node.find(qn("hh","border")).set("borderFillIDRef", self.border_id(borders, shading))
+            tabs = child(pPr, "tabs")
+            if tabs is not None:
+                node.set("tabPrIDRef", self.tab_id(tabs))
         semantic = _semantic(node)
         if semantic in self.para_semantics:
             ident = self.para_semantics[semantic]
@@ -270,6 +312,45 @@ class StylePool:
             if self.paras: self._append("paraProperties", node)
             self.para_semantics[semantic] = ident
         self.paras[k] = ident
+        return ident
+
+    def tab_id(self, tabs):
+        """Intern Word tab stops as an hh:tabPr (forward: hwpx_styles.tab_stops); return its id.
+
+        Positions are written as Hancom does: hp:case (HwpUnitChar) at twips x 5 with
+        unit HWPUNIT, hp:default at twice that value. Stops without an HWPX tabItem
+        (bar, negative or beyond 22 inches) are left out with a diagnostic.
+        """
+        stops = word_tab_stops(tabs)
+        kept = tuple(stop for stop in stops if tab_representable([stop]))
+        for stop in stops:
+            if stop not in kept:
+                self._diagnostic({"kind": "degraded_word_feature", "feature": "tab_stop",
+                                  "source_style": stop[1], "position": stop[0], "resolution": "tab stop dropped"})
+        if kept in self.tabs: return self.tabs[kept]
+        pool = self._pool("tabProperties")
+        if pool is None:
+            pool = ET.Element(qn("hh", "tabProperties"), itemCnt="0")
+            later = next((x for x in self.refs if x.tag in (qn("hh", "numberings"), qn("hh", "bullets"), qn("hh", "paraProperties"))), None)
+            self.refs.insert(list(self.refs).index(later) if later is not None else len(self.refs), pool)
+        node = ET.Element(qn("hh", "tabPr"), id="0", autoTabLeft="0", autoTabRight="0")
+        if kept:
+            switch = sub(node, "hp", "switch")
+            case = ET.SubElement(switch, qn("hp", "case"), {qn("hp", "required-namespace"): HWPUNIT_CHAR_NS})
+            default = sub(switch, "hp", "default")
+            for pos, kind, leader in kept:
+                sub(case, "hh", "tabItem", pos=pos * 5, type=TAB_TYPES[kind], leader=TAB_LEADERS[leader], unit="HWPUNIT")
+                sub(default, "hh", "tabItem", pos=pos * 10, type=TAB_TYPES[kind], leader=TAB_LEADERS[leader])
+        semantic = _semantic(node)
+        if semantic in self.tab_semantics:
+            ident = self.tab_semantics[semantic]
+        else:
+            existing = next((x.get("id") for x in pool if _semantic(x) == semantic), None)
+            ident = existing if existing is not None else str(max([integer(x.get("id"), -1) for x in pool] + [-1]) + 1)
+            if existing is None:
+                node.set("id", ident); self._append("tabProperties", node)
+            self.tab_semantics[semantic] = ident
+        self.tabs[kept] = ident
         return ident
 
     def style_id(self, pPr, rPr=None, calibrated=False):

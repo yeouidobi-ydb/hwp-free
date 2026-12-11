@@ -143,6 +143,7 @@ class HWPXPackage:
     def __init__(self) -> None:
         self._sections: list[bytes] = [minimal_section()]
         self._resources: list[tuple[str, str, str, bytes]] = []
+        self._parts: list[tuple[str, bytes]] = []
 
     def register_section(self, section: bytes | str | ET.Element, *, index: int | None = None) -> int:
         """Append a section or replace an existing section by zero-based index."""
@@ -172,6 +173,27 @@ class HWPXPackage:
         self._resources.append((item_id, href, media_type, bytes(data)))
         return href
 
+    def register_part(self, name: str, data: bytes) -> str:
+        """Add a ZIP entry that is not listed in ``content.hpf`` (e.g. ``Chart/chart1.xml``).
+
+        Hancom stores OOXML charts this way: the section's ``hp:chart chartIDRef``
+        names the ZIP path directly. Reserved package paths, sections, BinData
+        and duplicate names (case ignored) are refused.
+        """
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", name):
+            raise ValueError("part name must be a safe relative path with a folder")
+        folded = name.casefold()
+        if folded.startswith(("meta-inf/", "contents/", "bindata/")) or folded in ("mimetype", "version.xml"):
+            raise ValueError("reserved part name: " + name)
+        if any(folded == other.casefold() for other, _ in self._parts):
+            raise ValueError("duplicate part name: " + name)
+        self._parts.append((name, bytes(data)))
+        return name
+
+    def part_names(self) -> list[str]:
+        """Names registered with ``register_part``, in order."""
+        return [name for name, _ in self._parts]
+
     def to_bytes(self, *, header: bytes | None = None) -> bytes:
         version = ET.Element(qn("hv", "HCFVersion"), tagetApplication="WORDPROCESSOR", major="5", minor="1", micro="1", buildNumber="0", os="1", xmlVersion="1.5", application="", appVersion="")
         container = ET.Element(qn("ocf", "container"))
@@ -190,6 +212,8 @@ class HWPXPackage:
                 _zip_entry(z, f"Contents/section{i}.xml", section)
             for _, href, _, data in self._resources:
                 _zip_entry(z, href, data)
+            for name, data in self._parts:
+                _zip_entry(z, name, data)
         return out.getvalue()
 
     def publish(self, output_path: os.PathLike | str, *, verify: Callable[[Path], object] | None = None) -> Path:

@@ -204,7 +204,91 @@ def _grid(table, diagnostics=None):
                             "resolution":"declared omitted slots represented by empty cells"})
     return widths, origins
 
-def write_table(run_element, table, pool, write_blocks):
+# ---------------------------------------------------------------- Stage F2 (table properties)
+# Each mapping below is the inverse of the forward reader (hwpx_tables.table).
+# With the Word property absent, every attribute keeps its former literal, so
+# tables without these properties serialize byte for byte as before.
+
+# Word `cantSplit` on every row. The forward reader writes cantSplit for any
+# pageBreak other than "CELL" (hwpx_tables.py:233), so "NONE" (the value chosen
+# for this writer) and "TABLE" both read back the same.
+CANT_SPLIT_PAGE_BREAK = "NONE"
+_OFF = ("0", "false", "off")
+_VERTICAL = {"tbRl": "VERTICAL", "tbRlV": "VERTICAL", "tbLrV": "VERTICAL"}
+_TABLE_ALIGN = {"center": "CENTER", "right": "RIGHT", "end": "RIGHT"}
+
+
+def _on(element):
+    return element is not None and val(element, default="1") not in _OFF
+
+
+def _diagnose(pool, entry):
+    diagnostics = getattr(pool, "diagnostics", None)
+    if diagnostics is not None and entry not in diagnostics:
+        diagnostics.append(entry)
+
+
+def table_page_break(table, pool=None):
+    """hp:tbl pageBreak for Word's per-row cantSplit: one value for the whole table."""
+    rows = table.get("rows", [])
+    flags = [_on(child(row.get("trPr"), "cantSplit")) for row in rows]
+    if flags and all(flags):
+        return CANT_SPLIT_PAGE_BREAK
+    if any(flags) and pool is not None:
+        _diagnose(pool, {"kind": "degraded_word_feature", "feature": "row_cant_split", "part": table.get("part"),
+                         "rows": sum(flags), "of": len(flags),
+                         "resolution": "HWPX keeps one page-break setting per table; rows may split"})
+    return "CELL"
+
+
+def cell_text_direction(tcPr, pool=None, part=None):
+    """subList textDirection for Word's cell textDirection (forward: VERTICAL -> tbRl)."""
+    value = val(child(tcPr, "textDirection"))
+    if value in _VERTICAL:
+        return _VERTICAL[value]
+    if value not in (None, "lrTb", "tb", "lrTbV") and pool is not None:
+        _diagnose(pool, {"kind": "degraded_word_feature", "feature": "cell_text_direction", "part": part,
+                         "source_direction": value, "resolution": "HORIZONTAL"})
+    return "HORIZONTAL"
+
+
+def table_position(table):
+    """(horzAlign, horzOffset) of the table for Word's tblPr jc and tblInd."""
+    pr = table.get("tblPr")
+    align = _TABLE_ALIGN.get(val(child(pr, "jc"), default="left"), "LEFT")
+    offset = 0
+    indent = child(pr, "tblInd")
+    if align == "LEFT" and indent is not None and val(indent, "type", "dxa") == "dxa":
+        offset = max(0, integer(val(indent, "w"))) * 5
+    return align, offset
+
+
+def table_cell_spacing(table):
+    spacing = child(table.get("tblPr"), "tblCellSpacing")
+    if spacing is None or val(spacing, "type", "dxa") != "dxa":
+        return 0
+    return max(0, integer(val(spacing, "w"))) * 5
+
+
+def host_paragraph_properties(table):
+    """A w:pPr for the paragraph holding an inline table, or None.
+
+    The table is written with treatAsChar=1; for such a table the forward reader
+    takes the alignment and indent from the host paragraph (hwpx_tables.py:149-163),
+    not from hp:pos. The writer that creates the host hp:p passes this to
+    `pool.para_id` (or passes the hp:p as `write_table(..., host=)`).
+    """
+    align, offset = table_position(table)
+    if align == "LEFT" and not offset:
+        return None
+    ppr = ET.Element(w("pPr"))
+    ET.SubElement(ppr, w("jc"), {w("val"): {"CENTER": "center", "RIGHT": "right"}.get(align, "left")})
+    if offset:
+        ET.SubElement(ppr, w("ind"), {w("left"): str(offset // 5)})
+    return ppr
+
+
+def write_table(run_element, table, pool, write_blocks, host=None):
     widths, origins = _grid(table, pool.diagnostics)
     _checked_borders(table, widths, origins, pool.diagnostics)
     rows = table["rows"]; pr=table.get("tblPr")
@@ -214,9 +298,14 @@ def write_table(run_element, table, pool, write_blocks):
         heights.append(max(1,integer(val(height), 240))*5)
     table_border=pool.border_id(child(pr,"tblBorders"),child(pr,"shd"))
     repeat = any(child(row.get("trPr"),"tblHeader") is not None and val(child(row.get("trPr"),"tblHeader"),default="1") not in ("0","false","off") for row in rows)
-    tbl=sub(run_element,"tbl",id=0,zOrder=0,numberingType="TABLE",textWrap="TOP_AND_BOTTOM",textFlow="BOTH_SIDES",lock=0,dropcapstyle="None",pageBreak="CELL",repeatHeader=int(repeat),rowCnt=len(rows),colCnt=len(widths),cellSpacing=0,borderFillIDRef=table_border,noAdjust=0)
+    horz_align, horz_offset = table_position(table)
+    if host is not None:
+        host_pr = host_paragraph_properties(table)
+        if host_pr is not None:
+            host.set("paraPrIDRef", str(pool.para_id(host_pr)))
+    tbl=sub(run_element,"tbl",id=0,zOrder=0,numberingType="TABLE",textWrap="TOP_AND_BOTTOM",textFlow="BOTH_SIDES",lock=0,dropcapstyle="None",pageBreak=table_page_break(table, pool),repeatHeader=int(repeat),rowCnt=len(rows),colCnt=len(widths),cellSpacing=table_cell_spacing(table),borderFillIDRef=table_border,noAdjust=0)
     sub(tbl,"sz",width=sum(widths)*5,widthRelTo="ABSOLUTE",height=sum(heights),heightRelTo="ABSOLUTE",protect=0)
-    sub(tbl,"pos",treatAsChar=1,affectLSpacing=0,flowWithText=1,allowOverlap=0,holdAnchorAndSO=0,vertRelTo="PARA",horzRelTo="COLUMN",vertAlign="TOP",horzAlign="LEFT",vertOffset=0,horzOffset=0)
+    sub(tbl,"pos",treatAsChar=1,affectLSpacing=0,flowWithText=1,allowOverlap=0,holdAnchorAndSO=0,vertRelTo="PARA",horzRelTo="COLUMN",vertAlign="TOP",horzAlign=horz_align,vertOffset=0,horzOffset=horz_offset)
     sub(tbl,"outMargin",left=0,right=0,top=0,bottom=0)
     table_margin=_margin(pr,"tblCellMar")
     sub(tbl,"inMargin",**table_margin)
@@ -230,7 +319,7 @@ def write_table(run_element, table, pool, write_blocks):
             bord=pool.border_id(owner["borders"], owner["shade"])
             tc=sub(tr,"tc",name="",header=int(is_header),hasMargin=int(child(cp,"tcMar") is not None or child(row_exception,"tblCellMar") is not None),protect=0,editable=0,dirty=0,borderFillIDRef=bord)
             va=val(child(cp,"vAlign"),default="top")
-            content=sub(tc,"subList",id="",textDirection="HORIZONTAL",lineWrap="BREAK",vertAlign={"center":"CENTER","bottom":"BOTTOM"}.get(va,"TOP"),linkListIDRef=0,linkListNextIDRef=0,textWidth=0,textHeight=0,hasTextRef=0,hasNumRef=0)
+            content=sub(tc,"subList",id="",textDirection=cell_text_direction(cp, pool, table.get("part")),lineWrap="BREAK",vertAlign={"center":"CENTER","bottom":"BOTTOM"}.get(va,"TOP"),linkListIDRef=0,linkListNextIDRef=0,textWidth=0,textHeight=0,hasTextRef=0,hasNumRef=0)
             write_blocks(content,cell.get("blocks", []))
             if not list(content):
                 p=sub(content,"p",id=0,paraPrIDRef=pool.para_id(None),styleIDRef=pool.style_id(None),pageBreak=0,columnBreak=0,merged=0)

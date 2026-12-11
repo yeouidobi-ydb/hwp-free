@@ -455,6 +455,25 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
                                     raise ValueError("uncovered table slots")
                             except (TypeError, ValueError) as e:
                                 issue("table_grid_occupancy", "%s table %s: %s" % (name, counts["tables"], e))
+                # Stage F checks of entries the alignment path appends. Tab
+                # properties (F1) and chart parts (F4) fail closed; row-width
+                # sums (F2) are notes only: Hancom's own saved forms leave some
+                # rows narrower than their table.
+                if __package__:
+                    from .hwpx_rt_fmtgate import verify_tab_references
+                    from .hwpx_rt_tables import verify_table_widths
+                    from .hwpx_rt_charts import verify_chart_references
+                else:
+                    from hwpx_rt_fmtgate import verify_tab_references
+                    from hwpx_rt_tables import verify_table_widths
+                    from hwpx_rt_charts import verify_chart_references
+                if header is not None:
+                    for message in verify_tab_references(z, trees):
+                        issue("header_id_references", message)
+                section_trees = {n: trees[n] for n in sections if n in trees}
+                for message in verify_chart_references(z, section_trees):
+                    issue("bindata_parity", message)
+                result["compatibility_notes"].extend(verify_table_widths(z, section_trees)[:20])
     except (OSError, BadZipFile, ValueError, TimeoutError, RuntimeError, EOFError,
             NotImplementedError, zlib.error, lzma.LZMAError, struct.error, OverflowError) as e:
         issue("encryption_check" if isinstance(e, RuntimeError) and "password" in str(e).lower() else "xml_wellformed_and_namespaces", "Package verification stopped: " + str(e))

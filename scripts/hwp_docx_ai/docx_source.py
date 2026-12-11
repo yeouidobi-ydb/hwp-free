@@ -28,8 +28,11 @@ PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+W15 = "http://schemas.microsoft.com/office/word/2012/wordml"
 V = "urn:schemas-microsoft-com:vml"
-NS = {"w": W, "r": R, "a": A, "wp": WP, "w14": W14}
+WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+NS = {"w": W, "r": R, "a": A, "wp": WP, "w14": W14, "w15": W15, "wps": WPS, "c": C}
 
 
 def q(name):
@@ -147,6 +150,13 @@ def _int(value, default=0):
 _TOGGLE = {q("w:" + n) for n in ("b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow", "emboss", "imprint", "vanish", "specVanish")}
 
 
+def _tab_pos(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _merge(base, overlay, *, style_toggle=False):
     """Merge property children and their attributes, without sharing nodes."""
     if overlay is None:
@@ -167,6 +177,16 @@ def _merge(base, overlay, *, style_toggle=False):
                 out.attrib.pop(q("w:" + explicit), None)
                 out.attrib.pop(q("w:" + theme), None)
     out.attrib.update(overlay.attrib)
+    if overlay.tag == q("w:tabs"):
+        # Tab stops merge by position (a later stop at the same position wins);
+        # merging by tag would keep only the last w:tab.
+        stops = {}
+        for tab in list(out) + list(overlay):
+            stops[tab.get(q("w:pos"))] = tab
+        out[:] = []
+        for _, tab in sorted(stops.items(), key=lambda item: _tab_pos(item[0])):
+            out.append(deepcopy(tab))
+        return out
     for child in overlay:
         prev = out.find(child.tag)
         if style_toggle and child.tag in _TOGGLE:
@@ -209,8 +229,14 @@ def _target(owner, target):
 
 
 class _Reader:
-    def __init__(self, archive):
+    def __init__(self, archive, rich_objects=False):
         self.z = archive
+        # rich_objects adds link, memo, textbox and chart items (Stage F4). The
+        # default keeps the items, diagnostics and keys that Mode A publication
+        # (verify_hwpx._semantic_compare) compares today.
+        self.rich = bool(rich_objects)
+        self.charts = {}
+        self._memos_started = set()
         self.names = set(archive.namelist())
         if len(self.names) != len(archive.namelist()):
             raise ValueError("duplicate ZIP entry names")
@@ -613,11 +639,24 @@ class _Reader:
                     if content is not None:
                         self.paragraph_children(content, owner, base_rpr, result, field)
             elif tag in (q("w:hyperlink"), q("w:smartTag"), q("w:ins"), q("w:customXml")):
-                if tag == q("w:hyperlink"):
+                url = self.external_link(child, owner) if tag == q("w:hyperlink") and self.rich else None
+                if url is not None:
+                    marker = self.resolve_theme(deepcopy(base_rpr))
+                    result["runs"].append({"rPr": marker, "items": [{"kind": "link_start", "url": url}]})
+                elif tag == q("w:hyperlink"):
                     self.unsupported("hyperlink", owner, relationship=child.get(q("r:id")), anchor=val(child, "anchor"))
                 self.paragraph_children(child, owner, base_rpr, result, field)
+                if url is not None:
+                    result["runs"].append({"rPr": deepcopy(marker), "items": [{"kind": "link_end", "url": url}]})
             elif tag in (q("w:commentRangeStart"), q("w:commentRangeEnd")):
-                self.unsupported(tag.rsplit("}", 1)[-1], owner, id=val(child, "id"))
+                if self.rich and val(child, "id") is not None:
+                    start = tag == q("w:commentRangeStart")
+                    if start:
+                        self._memos_started.add(val(child, "id"))
+                    result["runs"].append({"rPr": self.resolve_theme(deepcopy(base_rpr)),
+                                           "items": [{"kind": "memo_start" if start else "memo_end", "id": val(child, "id")}]})
+                else:
+                    self.unsupported(tag.rsplit("}", 1)[-1], owner, id=val(child, "id"))
             else:
                 self.unsupported(tag.rsplit("}", 1)[-1], owner)
 
@@ -680,8 +719,58 @@ class _Reader:
             items.append({"kind": "text", "text": "\u00ad"})
         elif tag in (q("w:footnoteRef"), q("w:endnoteRef")):
             pass  # The note control supplies its own marker.
+        elif self.rich and tag == q("w:annotationRef"):
+            pass  # The memo control supplies its own marker.
+        elif self.rich and tag == q("w:commentReference"):
+            # A comment without a range is anchored at its reference mark.
+            ident = val(node, "id")
+            if ident is not None and ident not in self._memos_started:
+                self._memos_started.add(ident)
+                items.append({"kind": "memo_start", "id": ident})
+                items.append({"kind": "memo_end", "id": ident})
         else:
             self.unsupported(tag.rsplit("}", 1)[-1], owner)
+
+    def external_link(self, node, owner):
+        """The URL of an external `w:hyperlink`, or None (internal anchor, missing relationship)."""
+        rid = node.get(q("r:id"))
+        rel = self.rels(owner).get(rid) if rid else None
+        if not rel or not rel["external"] or not rel["type"].endswith("/hyperlink") or val(node, "anchor"):
+            return None
+        return rel["target"]
+
+    def rich_drawing(self, node, holder, anchored, owner, items):
+        """Chart and text box items of a `w:drawing` (rich_objects only); False if neither."""
+        graphic = holder.find(q("a:graphic") + "/" + q("a:graphicData"))
+        if graphic is None:
+            return False
+        extent = holder.find(q("wp:extent"))
+        try:
+            width = int(extent.get("cx", "0")) if extent is not None else 0
+            height = int(extent.get("cy", "0")) if extent is not None else 0
+        except ValueError:
+            return False
+        item = {"width": width, "height": height, "anchored": anchored}
+        if anchored:
+            item["anchor_element"] = deepcopy(holder)
+        if graphic.get("uri") == C:
+            chart = graphic.find(q("c:chart"))
+            rid = chart.get(q("r:id")) if chart is not None else None
+            rel = self.rels(owner).get(rid) if rid else None
+            if not rel or rel["external"] or not rel["type"].endswith("/chart") or rel["target"] not in self.names:
+                self.unsupported("external_or_missing_chart", owner, relationship=rid)
+                return True
+            self.charts[rel["target"]] = self.z.read(rel["target"])
+            items.append(dict(item, kind="chart", part=rel["target"]))
+            return True
+        if graphic.get("uri") == WPS:
+            shapes = graphic.findall(q("wps:wsp"))
+            box = shapes[0].find(q("wps:txbx") + "/" + q("w:txbxContent")) if len(shapes) == 1 else None
+            if box is None or holder.find(".//" + q("a:blip")) is not None:
+                return False
+            items.append(dict(item, kind="textbox", blocks=self.blocks(box, owner), shape=deepcopy(shapes[0])))
+            return True
+        return False
 
     def drawing(self, node, owner, items):
         holder = node.find(q("wp:inline"))
@@ -690,6 +779,8 @@ class _Reader:
             holder = node.find(q("wp:anchor"))
         if holder is None:
             self.object_text(node, owner, items)
+            return
+        if self.rich and self.rich_drawing(node, holder, anchored, owner, items):
             return
         blips = holder.findall(".//" + q("a:blip"))
         if len(blips) != 1:
@@ -860,6 +951,28 @@ class _Reader:
                     result[nid] = self.blocks(note, part)
         return result
 
+    def comments(self, main):
+        """Comment stories by id: author, date, initials, blocks and Word's done flag."""
+        part = self.by_type(main, "comments")
+        result = {}
+        if not part:
+            return result
+        done = {}
+        extended = self.by_type(main, "commentsExtended")
+        if extended:
+            for entry in self.xml(extended).iter(q("w15:commentEx")):
+                done[entry.get(q("w15:paraId"))] = entry.get(q("w15:done"), "0") in ("1", "true", "on")
+        for comment in self.xml(part).findall(q("w:comment")):
+            ident = val(comment, "id")
+            if ident is None:
+                continue
+            paragraphs = comment.findall(q("w:p"))
+            last = paragraphs[-1].get(q("w14:paraId")) if paragraphs else None
+            result[ident] = {"author": val(comment, "author", ""), "date": val(comment, "date"),
+                             "initials": val(comment, "initials", ""), "done": done.get(last, False),
+                             "blocks": self.blocks(comment, part)}
+        return result
+
     def read(self):
         main = self.by_type("", "officeDocument")
         if not main:
@@ -920,7 +1033,12 @@ class _Reader:
         footnotes = self.notes(self.by_type(main, "footnotes"), "footnote")
         endnotes = self.notes(self.by_type(main, "endnotes"), "endnote")
         custom = {name: self.z.read(name) for name in self.names if name.startswith("customXml/") and name.lower().endswith(".xml")}
-        return {"sections": sections, "stories": self.stories, "main_part": main, "footnotes": footnotes, "endnotes": endnotes, "media": self.media, "numbering": self.numbering, "customXml": custom, "diagnostics": self.diagnostics}
+        result = {"sections": sections, "stories": self.stories, "main_part": main, "footnotes": footnotes, "endnotes": endnotes, "media": self.media, "numbering": self.numbering, "customXml": custom, "diagnostics": self.diagnostics}
+        if self.rich:
+            theme = self.by_type(main, "theme")
+            result.update(comments=self.comments(main), charts=self.charts,
+                          theme=self.z.read(theme) if theme else None, color_mapping=dict(self.color_mapping))
+        return result
 
 
 def _container(child):
@@ -930,10 +1048,17 @@ def _container(child):
 
 
 @guarded_conversion
-def read_docx(path):
-    """Return sections, stories, notes, media and resolved numbering from DOCX."""
+def read_docx(path, *, rich_objects=False):
+    """Return sections, stories, notes, media and resolved numbering from DOCX.
+
+    With ``rich_objects`` the result also carries external hyperlinks
+    (``link_start``/``link_end`` items), comments (``memo_start``/``memo_end``
+    items and ``comments``), text boxes (``textbox`` items) and charts
+    (``chart`` items, ``charts``, ``theme``, ``color_mapping``). The default
+    keeps today's items, which Mode A publication compares.
+    """
     with ZipFile(path) as archive:
         budget = current_budget()
         budget.zip_directory(archive)
         budget.xml_parts(archive)
-        return _Reader(archive).read()
+        return _Reader(archive, rich_objects=rich_objects).read()

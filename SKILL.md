@@ -59,11 +59,26 @@ python $cli verify-hwpx '.\out.hwpx' --json
 
 - `--roundtrip-anchors`는 HWPX 입력에서만 쓸 수 있다. 원본과 대응이 분명한 문단에 `w:bookmarkStart`/`w:bookmarkEnd` 앵커가 붙고, 원본 해시 매니페스트가 DOCX에 들어간다.
 - **AI 편집 규칙(중요)**: 기존 run의 텍스트를 제자리(in place)에서 수정한다. 문단·셀·행을 지우고 다시 만들거나 서식 run을 합치지 않는다. `w:bookmarkStart`/`w:bookmarkEnd`를 삭제·이동·복제하지 않는다. 앵커가 사라지면 `ANCHORS_LOST`로 거부된다.
-- `roundtrip`이 적용하는 변경은 텍스트 채우기, 체크박스(☐/☑), 표 행 추가·안전한 행 삭제, 문단 추가다. 적용할 수 없는 구조 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 원인을 `issues`에 보고한다. 적용 가능한 변경만 반영하려면 `--allow-partial`을 명시한다. 추적 변경(tracked changes)이 남아 있으면 먼저 수락하거나 거부한다. 템플릿은 HWPX여야 한다(HWP 5 양식은 한글에서 HWPX로 저장).
+- `roundtrip`은 아래 v3 표의 Word 편집을 원본 양식에 반영한다. 적용할 수 없는 변경이 있으면 `PARTIAL_APPLY_BLOCKED`로 중단하고 항목별 원인을 `unapplied`에 보고한다. 적용 가능한 변경만 반영하려면 `--allow-partial`을 명시한다. 추적 변경(tracked changes)이 남아 있으면 먼저 수락하거나 거부한다. 템플릿은 HWPX여야 한다(HWP 5 양식은 한글에서 HWPX로 저장).
 - 결과가 이미 있으면 `OUTPUT_EXISTS`이며 `--overwrite`로 교체한다. 출력은 새 패키지 검증을 통과한 뒤에만 게시된다.
 - `docx-to-hwpx`(Mode A)는 서식을 원본 양식 없이 새로 구성한다. 장평·자간, 한글·원문자 번호(`가나다`, `①②③`), Wingdings·Symbol 글머리표는 HWPX 속성으로 옮긴다. 무늬 음영(`pct*`)은 단색으로 근사하고, 텍스트상자 같은 Word 전용 객체는 텍스트만 남기거나 생략하며 `warnings`에 기록한다. 이중선 굵기는 단순화될 수 있다. 기존 양식 보존이 중요하면 Mode B(`roundtrip`)를 쓴다.
 - **원본 한글 글씨체 자동 기억·복원**: `convert`는 원본 본문과 표에서 한글 글자 수가 가장 많은 대표 글씨체를 DOCX의 `customXml/hwpFreeSourceFonts.xml`에 기록한다(Word 본문과 서식은 그대로). `docx-to-hwpx`는 Word에서 어떤 글꼴로 편집했든 기본값으로 원본 한글 글씨체로 통일한다(`--match-source-font`와 같음). Word 글꼴을 유지하려면 `--keep-docx-fonts`, 특정 글씨체로 통일하려면 `--target-font '글꼴명'`을 쓴다. 세 옵션은 함께 쓸 수 없다. 기록이 없는 일반 DOCX는 기본값에서 자체 글꼴을 유지한다. 적용 결과는 JSON의 `source_font_restored.font`로 확인한다.
 - `verify-hwpx`는 mimetype, container, manifest, XML, 글꼴·테두리·스타일 참조, 표 격자, BinData, CRC, 암호화 표지를 검사한다. 필드 `ok`와 종료 코드를 함께 확인하고, `--source-docx`로 원본 DOCX와 텍스트를 대조할 수 있다.
+
+### Mode B v3: 실제 Word에서 편집·저장한 DOCX 반영
+
+사람이 Microsoft Word에서 직접 열어 편집하고 저장한 DOCX도 앵커와 원본 검증 정보가 남아 있으면 반영한다. Word가 저장하면서 바꾸는 문서 속성·설정·테마·글꼴 목록과 같은 의미의 XML 재저장은 편집으로 보지 않는다. 기존 방식(`strict`)이 거절하거나 서식 변경이 있으면 내용 비교 방식(`aligned`)으로 다시 시도한다. 결과 JSON의 `path`가 `strict` 또는 `aligned`다. `aligned`는 저장 전에 결과 HWPX를 다시 읽어 Word 문서의 글과 대조하고, 글이 하나라도 빠지거나 자리가 바뀌면 저장하지 않고 `TEXT_NOT_CONSERVED`로 멈춘다.
+
+| Word에서 한 편집 | 처리 |
+|---|---|
+| 글자 쓰기·지우기·붙여넣기, 셀 안 Enter·Shift+Enter·탭, 체크박스(☐/☑, Word 체크박스 컨트롤 포함) | 반영 |
+| 굵게·기울임·밑줄·취소선·형광펜·글자색·크기·글꼴, 정렬·문단 간격·들여쓰기·탭, 글머리표·번호, 하이퍼링크 | 반영. 다시 읽어 같은 값이 나오지 않는 서식과 스타일 변경은 원본 서식을 유지하고 `formatting_not_applied`와 경고로 알린다 |
+| 표 행 추가·삭제(세로 병합에 걸친 행 포함), 열 추가·삭제·너비 변경, 셀 합치기·나누기, 표 삭제, 문단 사이 새 표 | 반영. 병합 시작 행 삭제(`VERTICAL_MERGE_ORIGIN_DELETED`)와 세로 병합 옆 열 추가는 거부 |
+| 그림, 차트, 각주·미주·메모, 문단 안에 놓인 글상자 추가 | 반영. 차트의 내장 엑셀 데이터(`CHART_WORKBOOK_NOT_COPIED`)와 메모 완료 표시(`MEMO_DONE_STATE_NOT_APPLIED`)는 옮기지 않는다 |
+| 머리말·꼬리말 내용 수정, 쪽 나누기·단 나누기, 구역 나누기(원본이 한 구역이고 나누기가 하나일 때) | 반영 |
+| 떠 있는 글상자·도형, 쪽 크기·여백 변경, 남아 있는 변경 내용 추적 | 반영하지 않음(거부 또는 `unapplied`) |
+
+반영하지 못한 항목은 `unapplied`에 `reason`·`where`·`excerpt`·`guidance`로 남는다. 새로 넣은 개체에는 `NEW_OBJECT_DISPLAY_UNVERIFIED`, 고친 문단에는 `LAYOUT_CACHE_UNVERIFIED` 경고가 붙을 수 있으므로 한글 프로그램에서 열어 표시와 쪽 배치를 확인한다. 이 명령도 Word를 실행하지 않는다.
 
 ## 실행 환경과 재현 범위
 
