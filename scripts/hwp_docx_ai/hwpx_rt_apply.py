@@ -346,8 +346,12 @@ def _insert_at(p, offset, element):
 def apply_links(node, links, additions, section_roots):
     """Replace the text range of each external link by Hancom HYPERLINK field runs."""
     work = copy.deepcopy(node)
-    field_id = next_field_id(*section_roots)
+    # One allocator for every field added to the output (memos and tables built
+    # later draw from the same one), above the ids already in the live sections.
+    res = additions.res
+    res.observe_field_id(next_field_id(*section_roots) - 1)
     for start, end, url in sorted(links, reverse=True):
+        field_id = res.next_field_id()
         runs = split_runs(work, [start, end])
         inside = [r for s, e, r in runs if s >= start and e <= end and e > s]
         if not inside:
@@ -360,7 +364,6 @@ def apply_links(node, links, additions, section_roots):
             inside[0].addprevious(r)
         for r in inside:
             work.remove(r)
-        field_id += 1
     for lines in work.findall(h('linesegarray')):
         work.remove(lines)
     node.attrib.clear(); node.attrib.update(work.attrib)

@@ -182,20 +182,30 @@ class WordSaveRegression(unittest.TestCase):
                     self.assertIn(name, formatting)
 
     def test_direct_font_change_allows_text_but_warns(self):
-        def change(root):
-            t = next(t for t in root.iter(w('t')) if t.text)
-            t.text = 'font and text changed'
-            run = t.getparent()
-            props = run.find(w('rPr'))
-            if props is None:
-                props = ET.Element(w('rPr'))
-                run.insert(0, props)
-            ET.SubElement(props, w('color'), {w('val'): 'FF0000'})
-        xml(self.parts, MAIN, change)
-        result = self.ok()
-        self.assertIn('FORMATTING_CHANGE_NOT_APPLIED', json.dumps(result))
-        from test_docx_to_hwpx import xmlpart, SECTION
-        self.assertIn('font and text changed', ''.join(xmlpart(self.folder / 'result.hwpx', SECTION).itertext()))
+        # Colour of typed text is applied (and read back by the format gate);
+        # its size follows Word's run styles and is still only reported.
+        for prop, attrs in (('color', {w('val'): 'FF0000'}), ('sz', {w('val'): '40'})):
+            with self.subTest(prop=prop):
+                parts = self.parts.copy()
+
+                def change(root):
+                    t = next(t for t in root.iter(w('t')) if t.text)
+                    t.text = 'font and text changed'
+                    run = t.getparent()
+                    props = run.find(w('rPr'))
+                    if props is None:
+                        props = ET.Element(w('rPr'))
+                        run.insert(0, props)
+                    ET.SubElement(props, w(prop), attrs)
+                xml(parts, MAIN, change)
+                result = self.ok(parts)
+                if prop == 'color':
+                    self.assertIn('colour', result.get('formatting_applied', []))
+                    self.assertEqual(result['formatting_not_applied'], [])
+                else:
+                    self.assertIn('FORMATTING_CHANGE_NOT_APPLIED', json.dumps(result))
+                from test_docx_to_hwpx import xmlpart, SECTION
+                self.assertIn('font and text changed', ''.join(xmlpart(self.folder / 'result.hwpx', SECTION).itertext()))
 
     def test_table_grid_width_and_section_geometry_changes_block(self):
         # Stage F2 applies a column width change (regrid); page geometry still blocks.

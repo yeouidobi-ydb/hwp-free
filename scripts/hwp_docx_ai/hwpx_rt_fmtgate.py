@@ -247,7 +247,7 @@ def _item(name, kind, excerpt, detail):
             "locator": ["anchor", name], "excerpt": excerpt[:40], "detail": detail, "guidance": GUIDANCE}
 
 
-def format_gate(current_docx_parts, output_docx, applied):
+def format_gate(current_docx_parts, output_docx, applied, located=None):
     """Return FORMAT_NOT_CONSERVED items for applied formatting that the output does not carry.
 
     ``current_docx_parts``: the edited DOCX parts {name: bytes | root} (document and styles).
@@ -255,6 +255,9 @@ def format_gate(current_docx_parts, output_docx, applied):
     parts (see reconvert_parts). ``applied``: {anchor bookmark name: [kinds]}, kinds
     as detect_formatting_deltas names them ('colour' is accepted for 'color').
     An anchored paragraph that cannot be found on either side is reported too.
+    ``located`` ({key: edited w:p}) gives the edited paragraph of keys whose
+    bookmark Word dropped or that name a paragraph added in Word; the output
+    paragraph is then the one with the key's bookmark, else the aligned one.
     """
     cur, out = _parts(current_docx_parts), _parts(output_docx)
     if MAIN not in cur or MAIN not in out:
@@ -263,8 +266,12 @@ def format_gate(current_docx_parts, output_docx, applied):
     items = []
     for name in sorted(applied or {}):
         kinds = [("color" if k == "colour" else k) for k in applied[name]]
-        cp = _anchored(cur[MAIN], name)
-        op = _counterpart(cur[MAIN], out[MAIN], cp, name) if cp is not None else None
+        if located and located.get(name) is not None:
+            cp = located[name]
+            op = _counterpart(cp.getroottree().getroot(), out[MAIN], cp, name)
+        else:
+            cp = _anchored(cur[MAIN], name)
+            op = _counterpart(cur[MAIN], out[MAIN], cp, name) if cp is not None else None
         if cp is None or op is None:
             items.append(_item(name, ",".join(sorted(set(kinds))), _text(cp) if cp is not None else "",
                                "paragraph not found in the %s document" % ("edited" if cp is None else "output")))

@@ -266,6 +266,11 @@ class TemplateResources:
         self._memos += 1
         return self._memos
 
+    def observe_field_id(self, value):
+        """Count a field instance id used outside this instance (e.g. a link written into a live section)."""
+        if value is not None and 0 <= value <= 0xFFFFFFFF:
+            self._max_field = max(self._max_field, value)
+
     def next_field_id(self):
         """A field instance id (fieldBegin@id) above every one in the observed sections."""
         if self._max_field >= 0xFFFFFFFF:

@@ -714,6 +714,10 @@ class Planner:
         self.table_checks = []    # (template hp:tbl, current Table) for the table gate
         self.pair_nodes = {}      # id(current view w:p) -> (anchor, loc) of a paired anchored paragraph (F3)
         self.section_pairs = []   # (baseline, current) w:sectPr of section breaks paired by _plan_marks (F3)
+        self.para_pairs = []      # (anchor, current view w:p) of every paired anchored paragraph
+        self.view_norm = {}       # id(current view w:p) -> (view w:p, current_norm w:p); set by _run_aligned
+        self.current_norm = None
+        self._raw_index = None
         self.bbody_root = self.bbody[0].node.getroottree().getroot().find(w('body')) if self.bbody else None
         self.cbody_root = self.cbody[0].node.getroottree().getroot().find(w('body')) if self.cbody else None
 
@@ -752,6 +756,27 @@ class Planner:
 
     def source_paragraph(self, name):
         return self.src.get(name)
+
+    def norm_paragraph(self, node):
+        """The current_norm w:p (with its formatting) of a current view paragraph, or None."""
+        found = self.view_norm.get(id(node))
+        return found[1] if found is not None and found[0] is node else None
+
+    def raw_paragraph(self, node):
+        """The saved (raw) w:p of a current view paragraph, located by position; None when unsure."""
+        norm = self.norm_paragraph(node)
+        if norm is None or self.raw_root is None or self.current_norm is None:
+            return None
+        if self._raw_index is None:
+            norm_ps, raw_ps = list(self.current_norm.iter(w('p'))), list(self.raw_root.iter(w('p')))
+            self._raw_index = ({id(p): k for k, p in enumerate(norm_ps)}, raw_ps, norm_ps) \
+                if len(norm_ps) == len(raw_ps) else ({}, [], [])
+        index, raw_ps, _ = self._raw_index
+        k = index.get(id(norm))
+        if k is None:
+            return None
+        text = lambda p: ''.join(t.text or '' for t in p.iter(w('t')))
+        return raw_ps[k] if text(raw_ps[k]) == text(norm) else None
 
     def run(self):
         before = [_canon(x) for x in self.bbody_root.iter(w('sectPr'))] if self.bbody_root is not None else []
@@ -984,6 +1009,8 @@ class Planner:
                 roles[N[0]] = ['pair', Cg[N[0]], M[0]]
                 for k in N[1:]:
                     roles[k] = ['insert', Cg[k], None]
+        elif self.bulk_replace(Bg, Cg, M, N, U, used, matched, deletions, roles, loc):
+            pass   # several original paragraphs replaced as one selection
         else:
             first = Cg[N[0]]
             self.miss('ANCHOR_MISSING_OR_AMBIGUOUS', 'paragraph', loc, _block_text(first))
@@ -991,6 +1018,56 @@ class Planner:
                 roles[k] = ['unknown', Cg[k], None]
         for k, c in enumerate(Cg):
             entries.append(roles.get(k) or ['unknown_same', c, matched.get(k)])
+        return True
+
+    def bulk_replace(self, Bg, Cg, M, N, U, used, matched, deletions, roles, loc):
+        """Several anchored paragraphs selected and replaced by new paragraphs in Word.
+
+        Word drops the bookmarks of a replaced selection, so which new paragraph
+        took which old place cannot be told; the result is the same either way:
+        the old paragraphs, in order, take the new text and the rest are inserted
+        or deleted. Supported only when every replaced paragraph is plain text in
+        the template, the new blocks are paragraphs, both runs are contiguous and
+        start after the same unchanged blocks. A whole anchored table in the
+        selection is deleted (stage F2 op) only when no table is left there.
+        Returns False (the caller refuses as before) otherwise.
+        """
+        if len(M) < 2 or not N or not all(isinstance(Cg[k], Para) for k in N):
+            return False
+        paras = [b for b in M if isinstance(b, Para)]
+        tables = [b for b in M if isinstance(b, Table)]
+        if not paras or len(paras) + len(tables) != len(M):
+            return False
+        for b in paras:
+            name = b.anchors[0] if b.anchors else None
+            node = self.src.get(name)
+            rec = self.records.get(name) or {}
+            if node is None or rec.get('kind') == 'checkbox' or not _safe_text_paragraph(node):
+                return False
+        if tables and any(isinstance(Cg[k], Table) for k in range(len(Cg))):
+            return False
+        # Contiguity: no unchanged (matched) block between the selected ones.
+        mpos = [Bg.index(b) for b in M]
+        if mpos != list(range(mpos[0], mpos[-1] + 1)) or N != list(range(N[0], N[-1] + 1)):
+            return False
+        before_b = sum(1 for b in Bg[:mpos[0]] if b in U and U.index(b) in used)
+        before_c = sum(1 for k in range(N[0]) if k in matched)
+        if before_b != before_c:
+            return False
+        planned = len(self.ops)
+        for b in tables:
+            self.plan_delete_table(b, loc)
+        if len(self.ops) != planned + len(tables):
+            # plan_delete_table reported why; nothing of this selection is applied.
+            del self.ops[planned:]
+            for k in N:
+                roles[k] = ['unknown', Cg[k], None]
+            return True
+        for k, b in zip(N, paras):
+            roles[k] = ['pair', Cg[k], b]
+        for k in N[len(paras):]:
+            roles[k] = ['insert', Cg[k], None]
+        deletions.extend(paras[len(N):])
         return True
 
     def finish_container(self, B, entries, deletions, loc, hints=None):
@@ -1027,12 +1104,17 @@ class Planner:
                 continue
             if not isinstance(c, Para):
                 self.miss('OBJECT_ADDED_NOT_APPLIED', 'object', loc, _block_text(c)); entry[0] = 'unknown'; continue
+            added = None
             if c.extras:
-                kinds = sorted({x[0] for x in c.extras})
-                for kind in kinds:
-                    self.miss(EXTRA_REASON.get(kind, 'OBJECT_ADDED_NOT_APPLIED'), EXTRA_KIND.get(kind, 'object'), loc, c.tokens)
-                if not c.tokens:
-                    entry[0] = 'unknown'; continue
+                # Links and comments in a paragraph added in Word are written into
+                # the placed clone (after it is placed); anything else is reported.
+                added = self.inserted_objects(c, loc)
+                if added is None:
+                    kinds = sorted({x[0] for x in c.extras})
+                    for kind in kinds:
+                        self.miss(EXTRA_REASON.get(kind, 'OBJECT_ADDED_NOT_APPLIED'), EXTRA_KIND.get(kind, 'object'), loc, c.tokens)
+                    if not c.tokens:
+                        entry[0] = 'unknown'; continue
             ref = None; clone = None
             left = k - 1
             if left >= 0:
@@ -1068,6 +1150,9 @@ class Planner:
             entry.append(len(self.ops))
             self.ops.append({'op': 'insert_para', 'ref': ref, 'clone': clone, 'tokens': c.tokens, 'loc': loc,
                              'first': first, 'cnode': c.node})
+            if added is not None:
+                added['_insert'] = entry[3]
+                self.ops.append(added)
         for b in deletions:
             if isinstance(b, Table):
                 self.plan_delete_table(b, loc); continue
@@ -1133,6 +1218,7 @@ class Planner:
             if rec is None or node is None:
                 self.miss('ANCHOR_SOURCE_MISSING', 'paragraph', loc, c.tokens); return
             self.pair_nodes[id(c.node)] = (name, loc)
+            self.para_pairs.append((name, c.node))
             objects = None
             if c.extras != b.extras and c.frame_sig()[2] == b.frame_sig()[2]:
                 self.textboxes(b, c, loc)
@@ -1158,6 +1244,22 @@ class Planner:
             return
         if b.sig() != c.sig():
             self.miss('OBJECT_CHANGED_NOT_APPLIED', 'object', loc, _block_text(c))
+
+    def inserted_objects(self, c, loc):
+        """An 'objects' (links) or 'rich' (memos) op for a paragraph added in Word, or None.
+
+        Planned like additions to an empty anchored paragraph; the op carries
+        '_insert' (set by the caller) and is applied to the placed clone.
+        Pictures, notes, charts and text boxes in added paragraphs stay reported.
+        """
+        empty = Para(ET.Element(w('p')), '', [], ['#inserted'], [])
+        op = self.new_objects(empty, c, loc)
+        if op is not None:
+            return op if op['links'] and not op['pictures'] else None
+        op = self.new_rich_objects(empty, c, loc)
+        if op is not None and op['items'] and all(i['kind'] == 'memo' for i in op['items']):
+            return op
+        return None
 
     def new_objects(self, b, c, loc):
         """Plan pictures and external links added to an anchored paragraph.
@@ -1214,7 +1316,7 @@ class Planner:
         data its builder needs (note or comment element, chart part, holder).
         """
         from collections import Counter
-        if self.docx is None or self.raw_root is None or not b.anchors or c.tokens != b.tokens:
+        if self.docx is None or self.raw_root is None or not b.anchors:
             return None
         gained = Counter(c.extras) - Counter(b.extras)
         if Counter(b.extras) - Counter(c.extras) or not gained:
@@ -1230,9 +1332,20 @@ class Planner:
             else:
                 return None
         found = _anchor_paragraphs(self.raw_root, {b.anchors[0]}).get(b.anchors[0], [])
-        if len(found) != 1:
+        # Word drops the bookmark of a paragraph typed over (or replaced as part of
+        # a selection): the saved paragraph is then located by position.
+        raw_p = found[0] if len(found) == 1 else (self.raw_paragraph(c.node) if not found else None)
+        if raw_p is None:
             return None
-        raw_p = found[0]
+        if c.tokens != b.tokens:
+            # The text is replaced too ('set' op, applied first): object offsets count
+            # the saved paragraph's text, which must be exactly the text written.
+            if __package__:
+                from .hwpx_rt_apply import docx_text
+            else:
+                from hwpx_rt_apply import docx_text
+            if '\t' in c.tokens or '\n' in c.tokens or docx_text(raw_p) != c.tokens:
+                return None
         try:
             items = _rich_items(raw_p, self.docx, self.raw_rel)
         except (ValueError, KeyError, ET.XMLSyntaxError):
@@ -2708,6 +2821,14 @@ def prepare_views(baseline_data, main_bytes, expected_parts, relmaps, records, p
     baseline_norm = normalize(parse(baseline_data), relmap=relmaps.get('__baseline__:' + MAIN, {}))
     current = document_view(current_norm)
     baseline = document_view(baseline_norm)
+    if marks is not None:
+        # The views have no run formatting. Keep each current view paragraph's
+        # source paragraph in current_norm (same order before the views are
+        # rearranged below) for paragraphs whose bookmark Word dropped; the
+        # elements are held here so their ids stay valid.
+        cview, cnorm = list(current.iter(w('p'))), list(current_norm.iter(w('p')))
+        marks['view_norm'] = {id(v): (v, n) for v, n in zip(cview, cnorm)} if len(cview) == len(cnorm) else {}
+        marks['current_norm'] = current_norm
     unwrap_block_wrappers(baseline)
     unwrap_block_wrappers(current)
     _split_coalesced_tables(baseline, current)
@@ -3020,9 +3141,46 @@ def _anchor_paragraphs(root, names):
     return found
 
 
-# Kinds compared for newly typed text. Colour, size and font of typed or pasted
-# text follow Word's own run styles and are left to the template.
-_TYPED_KINDS = ('bold', 'italic', 'underline', 'strike', 'highlight')
+# Kinds compared for newly typed text. Size and font of typed or pasted text
+# follow Word's own run styles (a pasted link takes the theme font and 11 pt)
+# and are left to the template; colour is compared as the gate reads it back
+# (automatic and black are the same).
+_TYPED_KINDS = ('bold', 'italic', 'underline', 'strike', 'color', 'highlight')
+
+
+def _typed_norm(kind, value):
+    if kind in ('bold', 'italic', 'strike'):
+        return bool(value)
+    if kind == 'color':
+        text = str(value or '').lstrip('#').upper()
+        return '000000' if text in ('', 'AUTO', 'NONE') else text
+    return None if value in (None, '', 'none', False) else value
+
+
+def _typed_spans(cchars, ref_at):
+    """Spans of current characters whose typed kinds differ from their reference values.
+
+    `ref_at(k)` gives the reference values for current character k, or None to skip it.
+    """
+    spans = []
+    for k, (ch, values) in enumerate(cchars):
+        # Spaces count too: the format gate reads every character of an applied kind back.
+        ref = ref_at(k)
+        if ref is None:
+            continue
+        changes = {kind: {'before': ref.get(kind), 'after': values.get(kind)}
+                   for kind in _TYPED_KINDS if _typed_norm(kind, ref.get(kind)) != _typed_norm(kind, values.get(kind))}
+        if not changes:
+            continue
+        last = spans[-1] if spans else None
+        if last and last['end'] == k and last['changes'] == changes:
+            last['end'] = k + 1
+        else:
+            spans.append({'start': k, 'end': k + 1, 'changes': changes})
+    text = ''.join(c for c, _ in cchars)
+    for span in spans:
+        span['text'] = text[span['start']:span['end']]
+    return spans
 
 
 def _typed_text_changes(bp, cp, bsheet, csheet):
@@ -3038,7 +3196,7 @@ def _typed_text_changes(bp, cp, bsheet, csheet):
     _, bchars = _effective(bp, bsheet)
     _, cchars = _effective(cp, csheet)
     btext = ''.join(c for c, _ in bchars); ctext = ''.join(c for c, _ in cchars)
-    spans = []
+    refs = {}
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, btext, ctext, autojunk=False).get_opcodes():
         if tag not in ('insert', 'replace'):
             continue
@@ -3046,35 +3204,42 @@ def _typed_text_changes(bp, cp, bsheet, csheet):
         if ref is None:
             continue
         for k in range(j1, j2):
-            if cchars[k][0].isspace():
-                continue
-            values = cchars[k][1]
-
-            def norm(kind, value):
-                if kind in ('bold', 'italic', 'strike'):
-                    return bool(value)
-                return None if value in (None, '', 'none', False) else value
-            changes = {kind: {'before': ref.get(kind), 'after': values.get(kind)}
-                       for kind in _TYPED_KINDS if norm(kind, ref.get(kind)) != norm(kind, values.get(kind))}
-            if not changes:
-                continue
-            last = spans[-1] if spans else None
-            if last and last['end'] == k and last['changes'] == changes:
-                last['end'] = k + 1
-            else:
-                spans.append({'start': k, 'end': k + 1, 'changes': changes})
-    for span in spans:
-        span['text'] = ctext[span['start']:span['end']]
-    return spans
+            refs[k] = ref
+    return _typed_spans(cchars, refs.get)
 
 
-def formatting_edits(baseline_norm, current_norm, names, baseline_styles, current_styles):
+def _inserted_changes(bp, cp, bsheet, csheet):
+    """Run formatting of a paragraph added in Word, against the template paragraph it is cloned from.
+
+    The clone is written in the style of its first text run, so every typed
+    character is compared with that run (or the paragraph's defaults when the
+    clone has no text). Offsets count the current paragraph's w:t text.
+    """
+    if __package__:
+        from .hwpx_rt_formatting import _effective
+    else:
+        from hwpx_rt_formatting import _effective
+    _, bchars = _effective(bp, bsheet)
+    _, cchars = _effective(cp, csheet)
+    ref = bchars[0][1] if bchars else {}
+    return _typed_spans(cchars, lambda k: ref)
+
+
+def formatting_edits(baseline_norm, current_norm, names, baseline_styles, current_styles, pairs=None,
+                     inserts=None):
     """Formatting the user changed on anchored paragraphs: {name: delta}.
 
     Uses hwpx_rt_formatting.detect_formatting_deltas with both style sheets, so
     values are resolved through docDefaults and style chains and styles are
     compared by name (Word rewrites raw properties on every save). Without both
     style sheets nothing can be told apart and nothing is reported.
+
+    `pairs` ({name: current_norm w:p}) gives the edited paragraph of an anchor
+    whose bookmark Word dropped (typed over, replaced as part of a selection,
+    in nested tables) but that the alignment paired. `inserts` ({key: (op
+    index, clone anchor, current_norm w:p)}) are paragraphs added in Word:
+    their deltas are measured against the template paragraph they are cloned
+    from and carry '_op' (the insert_para op) instead of an anchor.
     """
     if baseline_styles is None or current_styles is None:
         return {}
@@ -3087,13 +3252,42 @@ def formatting_edits(baseline_norm, current_norm, names, baseline_styles, curren
     else:
         from hwpx_rt_formatting import _Sheet
     before, after = _anchor_paragraphs(baseline_norm, names), _anchor_paragraphs(current_norm, names)
+    for name, p in (pairs or {}).items():
+        if name in names and not after.get(name):
+            after[name] = [p]
     sheets = (_Sheet(baseline_styles), _Sheet(current_styles))
     out = {}
+    for key, (k, clone, cp) in sorted((inserts or {}).items()):
+        if len(before.get(clone, [])) != 1:
+            continue
+        bp = before[clone][0]
+        delta = detect_formatting_deltas(bp, cp, baseline_styles=baseline_styles, current_styles=current_styles)
+        # The text is all new: only the paragraph format and typed runs count.
+        spans = _inserted_changes(bp, cp, *sheets)
+        delta['runs'] = spans
+        delta['kinds'] = sorted(set(delta['paragraph']) | {kind for span in spans for kind in span['changes']})
+        delta['changed'] = bool(delta['kinds'])
+        if delta['changed']:
+            delta['_op'] = k
+            delta['_ctext'] = ''.join(''.join(t.text or '' for t in r.findall(w('t'))) for r in _own_runs(cp))
+            out[key] = delta
     for name in sorted(names):
         if len(before.get(name, [])) != 1 or len(after.get(name, [])) != 1:
             continue
         delta = detect_formatting_deltas(before[name][0], after[name][0],
                                          baseline_styles=baseline_styles, current_styles=current_styles)
+        if delta['text_changed'] and name in (pairs or {}) and after[name][0] is pairs[name]:
+            # Bookmark dropped: the paragraph was typed over, so all its text is typed
+            # text. Characters that happen to match the old text say nothing of the
+            # style, size, font or spacing the user chose; only typed kinds count.
+            spans = []
+            for span in delta['runs']:
+                changes = {k: v for k, v in span['changes'].items() if k in _TYPED_KINDS}
+                if changes:
+                    spans.append(dict(span, changes=changes))
+            delta['runs'] = spans
+            delta['kinds'] = sorted(set(delta['paragraph']) | {k for s in spans for k in s['changes']})
+            delta['changed'] = bool(delta['kinds'])
         if delta['text_changed']:
             typed = _typed_text_changes(before[name][0], after[name][0], *sheets)
             if typed:
@@ -3173,12 +3367,27 @@ def _object_resolvers(planner, docx, relmap, main_bytes, parse):
     planner.docx, planner.raw_root, planner.raw_rel = docx, raw_root, raw   # Stage F4
 
 
-def resolve_object_issues(package_issues, ops, expected_parts, docx, parse):
+def _rich_rel_leaves(ops):
+    """Relationship types of word/document.xml that planned notes, memos and charts account for."""
+    items = [i for op in ops if op['op'] == 'rich' for i in op['items']]
+    leaves = set()
+    if any(i['kind'] in _NOTE_PARTS or i['kind'] == 'memo' for i in items):
+        leaves |= {'comments', 'commentsExtended', 'commentsIds', 'commentsExtensible', 'people', 'footnotes',
+                   'endnotes'}
+    if any(i['kind'] == 'chart' for i in items):
+        leaves.add('chart')
+    return leaves
+
+
+def resolve_object_issues(package_issues, ops, expected_parts, docx, parse, explained=()):
     """Drop the package issues that planned pictures and links explain.
 
     A media part is cleared only when a planned picture uses it; the document's
     relationship change only when every gained relationship is a planned
-    picture (by image bytes) or link (by URL) and none was lost.
+    picture (by image bytes) or link (by URL) and none was lost. Relationship
+    types in `explained` (those of planned notes, memos and charts, which
+    _explain_rich_issues accounts for) are left out of the comparison, so a
+    paragraph gaining a link and a memo together is cleared too.
     """
     import hashlib
     from collections import Counter
@@ -3194,7 +3403,7 @@ def resolve_object_issues(package_issues, ops, expected_parts, docx, parse):
     def signatures(parts):
         out = []
         for leaf, target, mode in _document_rels(parts, parse).values():
-            if leaf in _IGNORABLE_RELS:
+            if leaf in _IGNORABLE_RELS or leaf in explained:
                 continue
             out.append((leaf, digest(parts, target) if leaf == 'image' and mode == 'Internal' else target, mode))
         return Counter(out)
@@ -3231,6 +3440,14 @@ def _prebuild_tables(planner, additions, docx):
     return failed
 
 
+def _op_node(op, ops, src):
+    """The template paragraph an object op writes into: the placed clone of an added paragraph, or its anchor's."""
+    if '_insert' in op:
+        placed = ops[op['_insert']].get('_placed')
+        return placed if placed is not None and placed.getparent() is not None else None
+    return src[op['name']]
+
+
 def _apply_objects(ops, src, roots, additions, docx, touched):
     """Write planned pictures and links into their template paragraphs."""
     if __package__:
@@ -3241,7 +3458,10 @@ def _apply_objects(ops, src, roots, additions, docx, touched):
     for op in ops:
         if op['op'] != 'objects':
             continue
-        node = src[op['name']]
+        node = _op_node(op, ops, src)
+        if node is None:
+            failed.append(_object_failure('FIELD_NOT_APPLIED', 'field', op, ValueError('inserted paragraph not placed')))
+            continue
         try:
             with additions.res.transaction():
                 before = copy.deepcopy(node)
@@ -3283,9 +3503,16 @@ def _apply_formatting(fedits, ops, src, additions, docx, parse, touched, per_anc
             numbering = None
     missing, done = set(), set()
     for name, delta in sorted(fedits.items()):
-        node = src.get(name)
-        if node is None or name in deleted or (delta.get('text_changed') and name not in written):
-            missing |= set(delta['kinds']); continue
+        if '_op' in delta:
+            # A paragraph added in Word: the clone placed by its insert_para op.
+            op = ops[delta['_op']] if delta['_op'] < len(ops) else {}
+            node = op.get('_placed') if op.get('op') == 'insert_para' else None
+            if node is None or node.getparent() is None:
+                missing |= set(delta['kinds']); continue
+        else:
+            node = src.get(name)
+            if node is None or name in deleted or (delta.get('text_changed') and name not in written):
+                missing |= set(delta['kinds']); continue
         left = set(apply_formatting(node, delta, additions, numbering))
         missing |= left
         if set(delta['kinds']) - left:
@@ -3427,7 +3654,10 @@ def _apply_rich(ops, src, additions, docx, touched):
     reasons = {'footnote': 'NOTE_NOT_APPLIED', 'endnote': 'NOTE_NOT_APPLIED', 'memo': 'NOTE_NOT_APPLIED',
                'chart': 'OBJECT_ADDED_NOT_APPLIED', 'textbox': 'OBJECT_ADDED_NOT_APPLIED'}
     for op in plans:
-        node = src[op['name']]
+        node = _op_node(op, ops, src)
+        if node is None:
+            failed.append(_object_failure('NOTE_NOT_APPLIED', 'memo', op, ValueError('inserted paragraph not placed')))
+            continue
         res = additions.res
         before = copy.deepcopy(node)
         done = {}
@@ -3882,15 +4112,19 @@ def _table_gate(checks, output_view):
     return out
 
 
-def _format_gate(docx, out_parts, per_anchor):
-    """Stage F1: every applied formatting kind must read back from the re-converted output."""
+def _format_gate(docx, out_parts, per_anchor, located=None):
+    """Stage F1: every applied formatting kind must read back from the re-converted output.
+
+    `located` gives the edited paragraph of keys without a surviving bookmark
+    (dropped bookmarks, inserted paragraphs).
+    """
     if not per_anchor or docx is None:
         return []
     if __package__:
         from .hwpx_rt_fmtgate import format_gate
     else:
         from hwpx_rt_fmtgate import format_gate
-    items = format_gate(docx, out_parts, per_anchor)
+    items = format_gate(docx, out_parts, per_anchor, located=located)
     for item in items:
         item.setdefault('guidance', GUIDANCE.get(item.get('reason'), GUIDANCE['DEFAULT']))
         item.setdefault('kind', 'format')
@@ -3977,6 +4211,8 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
     source_records = {p: n for n, p in src.items()}
     template_chars = hwpx_chars(roots.values())
     planner = Planner(bmodel, cmodel, by_name, src, source_records)
+    planner.view_norm = marks.get('view_norm') or {}
+    planner.current_norm = marks.get('current_norm')
     docx = (story_parts or {}).get('__docx__')
     if docx is not None:
         _object_resolvers(planner, docx, relmaps.get(MAIN, {}), main_bytes, parse)
@@ -3988,7 +4224,8 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
     unapplied = []
     package_issues, cleared_stories = resolve_story_issues(package_issues, expected_parts, story_parts or {}, parse)
     package_issues, ole_kept = resolve_ole_issues(package_issues, expected_parts, story_parts or {}, parse)
-    package_issues = resolve_object_issues(package_issues, planner.ops, expected_parts, docx, parse)
+    package_issues = resolve_object_issues(package_issues, planner.ops, expected_parts, docx, parse,
+                                           explained=_rich_rel_leaves(planner.ops))
     for issue in package_issues:
         item = dict(issue)
         item.setdefault('kind', 'object')
@@ -4009,9 +4246,24 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
     # Stage E: formatting of anchored paragraphs that the user changed, applied
     # through append-only header entries. Without the edited DOCX parts nothing
     # is applied and the formatting is reported as before.
+    located = {}       # key -> current_norm w:p, for the format gate
+    fpairs, finserts = {}, {}
+    anchored_now = _anchor_paragraphs(current_norm, names)
+    for name, cnode in planner.para_pairs:
+        if not anchored_now.get(name):
+            p = planner.norm_paragraph(cnode)
+            if p is not None:
+                fpairs[name] = located[name] = p
+    for k, op in enumerate(planner.ops):
+        if op['op'] == 'insert_para' and op.get('cnode') is not None and op.get('clone') in names:
+            p = planner.norm_paragraph(op['cnode'])
+            if p is not None:
+                key = '#insert%d' % k
+                finserts[key] = (k, op['clone'], p)
+                located[key] = p
     try:
-        fedits = formatting_edits(baseline_norm, current_norm, names, styles(expected_parts), styles(story_parts)) \
-            if docx is not None else {}
+        fedits = formatting_edits(baseline_norm, current_norm, names, styles(expected_parts), styles(story_parts),
+                                  pairs=fpairs, inserts=finserts) if docx is not None else {}
     except Exception:   # detection only: report formatting as before
         fedits = {}
     skipped_kinds = set()
@@ -4098,7 +4350,7 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
             normalize_section_breaks(output_view)
         mismatches = gate_compare(current, output_view)
         picture_mismatches = _picture_gate(planner.ops, data, docx) + _merge_structure_gate(planner.merge_checks)
-        picture_mismatches += _format_gate(docx, out_parts, per_anchor)
+        picture_mismatches += _format_gate(docx, out_parts, per_anchor, located)
         picture_mismatches += _table_gate(planner.table_checks, output_view)
         picture_mismatches += _mark_gates(planner, marks, out_parts, main_bytes, parse)
         picture_mismatches += _story_gate(story, out_parts, docx)
