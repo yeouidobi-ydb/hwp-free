@@ -116,6 +116,9 @@ class Engine:
         self.lists=Lists(self.doc,self.fmt)
         self.drawing_id=self.bookmark_id=self.part_id=self.comment_id=0
         self.bookmark_names=set()
+        self.bookmark_targets={}
+        self.explicit_bookmarks={}
+        self.bookmark_definitions=set()
         self.notes={}
         self.memo_defs={}
         self.sec_index=0
@@ -175,11 +178,7 @@ class Engine:
 
     def bookmark(self,p,name):
         self.bookmark_id+=1
-        base=self.bookmark_name(name)
-        actual=base
-        if actual in self.bookmark_names:
-            actual=base[:30]+"_"+str(self.bookmark_id)
-        self.bookmark_names.add(actual)
+        actual=self._bookmark_definition(name, cell=True)
         pos=1 if len(p) and p[0].tag==q("w:pPr") and p.tag==q("w:p") else 0
         p.insert(pos,el("w:bookmarkStart",id=self.bookmark_id,name=actual))
         add(p,"w:bookmarkEnd",id=self.bookmark_id)
@@ -188,6 +187,34 @@ class Engine:
     def bookmark_name(name):
         result=re.sub(r"\W","_",name)[:40] or "HWPBookmark"
         return result if result[0].isalpha() or result[0]=="_" else "_"+result[:39]
+
+    @staticmethod
+    def _source_bookmark(node):
+        data=next((c.data for c in node.children if c.tag==0x57),b"")
+        return name_field(data,0)
+
+    def _unique_bookmark(self, name):
+        base = candidate = self.bookmark_name(name)
+        number = len(self.bookmark_names) + 1
+        while candidate.casefold() in self.bookmark_names:
+            suffix = "_" + str(number)
+            candidate = base[:40-len(suffix)] + suffix
+            number += 1
+        self.bookmark_names.add(candidate.casefold())
+        return candidate
+
+    def _bookmark_target(self, name):
+        if name not in self.bookmark_targets:
+            self.bookmark_targets[name] = self._unique_bookmark(name)
+        return self.bookmark_targets[name]
+
+    def _bookmark_definition(self, name, *, cell=False):
+        # Named cells generate automatic bookmarks. An explicit source bookmark
+        # with the same literal name remains the target of internal links.
+        if (cell and name in self.explicit_bookmarks) or name in self.bookmark_definitions:
+            return self._unique_bookmark(name)
+        self.bookmark_definitions.add(name)
+        return self._bookmark_target(name)
 
     def apply_geometry(self,node):
         self.outline=hw.u16(node.data,18)
@@ -983,18 +1010,16 @@ class Engine:
                                 continue
                             attrs={"r:id":part.relate_to(target,REL+"hyperlink",True)}
                         else:
-                            attrs={"anchor":self.bookmark_name(target.lstrip("#?"))}
+                            attrs={"anchor":self._bookmark_target(target.lstrip("#?"))}
                         link=add(current(),"w:hyperlink",**attrs)
                         self.stats["hyperlinks"]+=1
                 elif cid=="bokm":
-                    data=next((c.data for c in val.children if c.tag==0x57),b"")
-                    name=name_field(data,0)
+                    name=self._source_bookmark(val)
                     if name:
                         self.bookmark_id+=1
-                        safe=self.bookmark_name(name)
+                        safe=self._bookmark_definition(name)
                         add(current(),"w:bookmarkStart",id=self.bookmark_id,name=safe)
                         add(current(),"w:bookmarkEnd",id=self.bookmark_id)
-                        self.bookmark_names.add(safe)
                 elif cid=="atno":
                     k=hw.u32(val.data,4)&15
                     num,_,pre,post=hw.read("4H",val.data,8)
@@ -1089,7 +1114,18 @@ class Engine:
                 self.doc.settings.odd_and_even_pages_header_footer=True
                 break
         for name in self.source.sections:
-            self.memo_defs.update(hw.memo_groups(hw.tree(self.source.stream(name))))
+            root = hw.tree(self.source.stream(name))
+            self.memo_defs.update(hw.memo_groups(root))
+            for node in root.walk():
+                if node.tag == 0x47 and node.id == "bokm":
+                    raw = self._source_bookmark(node)
+                    if raw:
+                        self.explicit_bookmarks[raw] = None
+            del root
+        # Reserve names before emitting forward links. Keep already valid names
+        # ahead of names that need punctuation replacement or truncation.
+        for raw in sorted(self.explicit_bookmarks, key=lambda value: value != self.bookmark_name(value)):
+            self._bookmark_target(raw)
         for i,name in enumerate(self.source.sections):
             if i:
                 self.new_section("nextPage")
@@ -1129,6 +1165,13 @@ class Engine:
                     pads.append(sum(int(m.get(q("w:w"),0)) for m in mar if m.tag in (q("w:top"),q("w:bottom"))))
                 h.set(q("w:val"),str(max(1,int(h.get(q("w:val")))-min(pads,default=0))))
         unicode_list_labels(self.lists.root)
+        # Identity-only character styles keep direct run formatting intact.
+        # Matching the name to the ID keeps it stable when Word resaves it.
+        for style_id in self.fmt.style_fonts:
+            style = add(self.doc.styles.element, "w:style", type="character",
+                        styleId=style_id, customStyle=1)
+            add(style, "w:name", val=style_id)
+            add(style, "w:semiHidden")
         unique_style_names(self.doc.styles.element)
         self.doc.save(path)
 
@@ -1160,7 +1203,7 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
         else:
             from source_fonts import embed
         counts = engine.source_font_counts if any(engine.source_font_counts.values()) else engine.source_font_fallback_counts
-        embed(tmp, counts, report["font_substitutions"])
+        embed(tmp, counts, report["font_substitutions"], style_fonts=engine.fmt.style_fonts)
         if strict and any(item["severity"]!="info" for item in report["issues"]):
             raise ValueError("Strict conversion: "+str([i for i in report["issues"] if i["severity"]!="info"][:3]))
         with ZipFile(tmp) as z:

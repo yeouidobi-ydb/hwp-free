@@ -7,6 +7,7 @@ from itertools import groupby
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -14,8 +15,10 @@ import tempfile
 from zipfile import ZipFile
 
 if __package__:
+    from . import row_height_bindings
     from .resource_guard import guarded_conversion, current_budget, checkpoint
 else:
+    import row_height_bindings
     from resource_guard import guarded_conversion, current_budget, checkpoint
 
 if __package__:
@@ -27,8 +30,8 @@ if __package__:
     from .hwp5_ooxml import fit_line,numeric_line,unicode_list_labels,line_runs
     from .pua_map import PUA, hwpx_pua_font, legacy_symbol_font, pua_spans, translate_pua
     from .hwpx_styles import Styles, BORDER, color as hwpx_color
-    from .hwpx_tables import table
-    from .hwpx_drawings import SHAPES, box, drawing, signed
+    from .hwpx_tables import table, fit_attachment_page
+    from .hwpx_drawings import SHAPES, box, drawing, reserve_inline_picture_left, signed
 else:
     from hwpx_xml import button_char_key, button_label, unique_style_names, fit_form_height, hard_stop_after, set_page_break_before, advance_revision_markers
     from hyperlinks import command_target,external_uri
@@ -38,8 +41,8 @@ else:
     from hwp5_ooxml import fit_line,numeric_line,unicode_list_labels,line_runs
     from pua_map import PUA, hwpx_pua_font, legacy_symbol_font, pua_spans, translate_pua
     from hwpx_styles import Styles, BORDER, color as hwpx_color
-    from hwpx_tables import table
-    from hwpx_drawings import SHAPES, box, drawing, signed
+    from hwpx_tables import table, fit_attachment_page
+    from hwpx_drawings import SHAPES, box, drawing, reserve_inline_picture_left, signed
 
 VERSION="1.0"
 FIELDS=("sections paragraphs tables nested_tables logical_cells merged_Regions numbered_paragraphs "
@@ -104,10 +107,26 @@ class Story:
 
 
 class Engine:
-    def __init__(self,source,accepted,roundtrip_anchors=False):
+    def __init__(self,source,accepted,roundtrip_anchors=False,*,legacy_page_origin=False,
+                 legacy_underline_color=False,legacy_form_position=False,legacy_form_pagination=False,
+                 legacy_split_links=False,legacy_inline_rotation=False,fallback_line_metrics=False,
+                 legacy_inline_cell_padding=False):
+        self.legacy_inline_rotation=legacy_inline_rotation
+        self.inline_rotation_changed=False
+        self.legacy_inline_cell_padding=legacy_inline_cell_padding
+        self.inline_cell_padding_changed=False
+        self.legacy_split_links=legacy_split_links
+        self.grouped_hyperlinks=False
+        self.legacy_form_pagination=legacy_form_pagination
+        self.form_pagination_changed=False
+        self.legacy_underline_color=legacy_underline_color
+        self.legacy_form_position=legacy_form_position
+        self.legacy_page_origin=legacy_page_origin
+        self.has_page_origin=False
         self.src=source
         self.roundtrip_anchors=roundtrip_anchors
         self.anchor_candidates=[]
+        self.thread_fields=[]
         self.anchor_paths={}
         self.accept=accepted
         self.pkg=Package()
@@ -130,8 +149,9 @@ class Engine:
                          any(x.get("shape")=="CONTINUOUS" for x in head.iterfind(".//{*}strikeout")))
         strike_shapes=Counter(el.get("shape") for el in head.iterfind(".//{*}strikeout"))
         self.default_3d=(strike_shapes["3D"]>0.95*sum(strike_shapes.values()) and strike_shapes["3D"]>100)
-        self.styles=Styles(self,head)
+        self.styles=Styles(self,head,fallback_line_metrics=fallback_line_metrics)
         self.char_refs={};self.rendered_styles={}
+        self.style_fonts={}
         self.revision_id=0
         self.text_width=self.available=42520
         self.text_height=70000
@@ -154,7 +174,14 @@ class Engine:
         if sid is None:
             from lxml.etree import tostring
             props=self.styles.run(key,script)
+            refs=first(self.styles.maps["charPr"].get(key),"fontRef")
+            originals={lang:faces.get(attr(refs,lang)) for lang,faces in self.styles.faces.items()}
+            originals={k:v for k,v in originals.items() if v}
             signature=tostring(props)
+            # Two unavailable faces can produce identical visible Word styles.
+            # Preserve legacy style numbering in protected template projections.
+            if not self.roundtrip_anchors:
+                signature=(signature,tuple(sorted(originals.items())))
             sid=self.rendered_styles.get(signature)
             if sid is None:
                 sid="HRun"+str(len(self.rendered_styles)+1)
@@ -163,6 +190,14 @@ class Engine:
                 w(style,"name",val=sid)
                 style.append(deepcopy(props))
                 self.style_by_id[sid]=props
+            fonts=first(props,"rFonts")
+            baseline=fonts.get(q("w:eastAsia")) if fonts is not None else None
+            if baseline and originals:
+                previous=self.style_fonts.setdefault(sid,(baseline,originals))[1]
+                # A shared legacy style cannot identify a conflicting source slot.
+                for lang in list(previous):
+                    if previous[lang]!=originals.get(lang):
+                        del previous[lang]
             self.char_refs[cache]=sid
         rp=w(r,"rPr");w(rp,"rStyle",val=sid)
         if mark:w(rp,"shd",val="clear",fill=mark.lstrip("#"))
@@ -179,6 +214,10 @@ class Engine:
                 track=parent is self.body and el in self.final_body_record_targets
                 clear_story=not (story.fields or story.deleted or story.inserted or story.mark) if track else False
                 self.paragraph(el,parent,story,depth)
+                if (lines and not self.legacy_form_pagination and len(parent)>start
+                        and parent[-1].tag==q("w:tbl") and len(self.src.sections)==1):
+                    if fit_attachment_page(el,parent[-1],self.text_height):
+                        self.form_pagination_changed=True
                 if self.roundtrip_anchors and el in self.anchor_paths:
                     emitted = parent[start:]
                     if len(emitted)==1 and emitted[0].tag==q("w:p"):
@@ -258,7 +297,7 @@ class Engine:
                 title=title.getnext()
             if title is not None and title.tag==q("w:p") and first(title,"pPr") in titles:
                 set_page_break_before(first(title,"pPr"))
-                fit_form_height(t,tight=tight)
+                fit_form_height(t,tight=tight,preserve=self.word_minima)
             elif title is not None and title.tag==q("w:tbl") and title in titles:
                 spacer=elem("w:p")
                 spp=w(spacer,"pPr")
@@ -266,9 +305,9 @@ class Engine:
                 w(spp,"spacing",before=0,after=0,line=1,lineRule="exact")
                 w(w(spp,"rPr"),"sz",val=2)
                 title.addprevious(spacer)
-                fit_form_height(t,tight=tight)
+                fit_form_height(t,tight=tight,preserve=self.word_minima)
             elif hard_stop_after(t):
-                fit_form_height(t,tight=tight)
+                fit_form_height(t,tight=tight,preserve=self.word_minima)
         self.form_candidates=[];self.form_titles=[]
 
     def paragraph(self,el,parent,story,depth):
@@ -316,11 +355,22 @@ class Engine:
                 emitted=True
             return current
 
+        last_link=None
         def target():
+            nonlocal last_link
             dst=p()
             for field_type,data in story.fields.values():
                 if field_type=="hyperlink":
-                    dst=add(dst,"w:hyperlink",**data)
+                    # Each fieldBegin creates its own data dict, even for the
+                    # same URL. Only reuse the immediate paragraph child so
+                    # range markers and other intervening objects stay put.
+                    if (not self.legacy_split_links and last_link is not None
+                            and last_link[0] is data and len(dst) and dst[-1] is last_link[1]):
+                        dst=last_link[1]
+                        self.grouped_hyperlinks=True
+                    else:
+                        dst=add(dst,"w:hyperlink",**data)
+                        last_link=(data,dst)
             if not self.accept and (story.deleted or story.inserted):
                 self.revision_id+=1
                 dst=w(dst,"del" if story.deleted else "ins",id=self.revision_id,author="HWPX")
@@ -460,6 +510,10 @@ class Engine:
             elif name=="fieldBegin":
                 fields={ch.get("name"):ch.text for ch in node.iterfind("./{*}parameters/*")}
                 typ=node.get("type");keyid=attr(node,"id")
+                previous = story.fields.get(keyid)
+                if previous and previous[0] == "comment":
+                    self._orphan_memo_as_point(previous[1])
+                    story.fields.pop(keyid)
                 if typ=="HYPERLINK":
                     url=command_target(fields["Command"]) if fields.get("Command") else fields.get("URL") or ""
                     if url:
@@ -474,16 +528,35 @@ class Engine:
                         story.fields[keyid]=("hyperlink",data);self.stats["hyperlinks"]+=1
                 elif typ=="MEMO":
                     root,part=self.collection("comments");idx=len(root)
-                    comment=w(root,"comment",id=idx,author=fields.get("Author") or "HWPX")
+                    author = fields.get("Author", "HWPX") or ""
+                    comment = w(root, "comment", id=idx, author=author)
+                    created = fields.get("CreateDateTime")
+                    if created:
+                        try:
+                            timestamp = datetime.fromisoformat(created)
+                        except ValueError:
+                            self.notice("memo_date_not_applied", "Memo timestamp cannot be represented in Word", "warning")
+                        else:
+                            # Keep Word timestamps exactly. Hancom may use a
+                            # space instead of the OOXML date/time separator.
+                            ooxml_timestamp = re.fullmatch(
+                                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                r"(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?", created)
+                            comment.set(q("w:date"), created if ooxml_timestamp else timestamp.isoformat())
                     self.story_part(node,part,comment,0)
-                    w(p(),"commentRangeStart",id=idx);story.fields[keyid]=("comment",idx)
+                    self.thread_fields.append((keyid, comment, node.get("metaTag", "")))
+                    start = w(p(), "commentRangeStart", id=idx)
+                    story.fields[keyid] = ("comment", (idx, start))
                 else:story.fields[keyid]=(typ,None)
             elif name=="fieldEnd":
                 field=story.fields.pop(attr(node,"beginIDRef"),None)
                 if field and field[0]=="comment":
-                    w(p(),"commentRangeEnd",id=field[1]);w(w(p(),"r"),"commentReference",id=field[1])
-            elif name=="autoNum" and attr(node,"numType")=="PAGE":
-                w(p(),"fldSimple",instr=" PAGE ");self.stats["page_numbers"]+=1
+                    idx, _ = field[1]
+                    w(p(), "commentRangeEnd", id=idx)
+                    w(w(p(), "r"), "commentReference", id=idx)
+            elif name=="autoNum" and attr(node,"numType") in ("PAGE", "TOTAL_PAGE"):
+                code = "PAGE" if attr(node,"numType") == "PAGE" else "NUMPAGES"
+                w(p(),"fldSimple",instr=f" {code} ");self.stats["page_numbers"]+=1
         def update_skipped_revisions(node):
             # A range can end inside an omitted object; retain marker state for
             # the following content without converting that object's payload.
@@ -499,6 +572,9 @@ class Engine:
                 mark_props=deepcopy(self.styles.run(runs[-1].get("charPrIDRef"),"hangul"))
                 first(current,"pPr").append(mark_props)
             if depth and parent.tag==q("w:tc"):
+                if (not self.legacy_inline_cell_padding and first(first(parent, "tcPr"), "textDirection") is None
+                        and reserve_inline_picture_left(current, self.available)):
+                    self.inline_cell_padding_changed=True
                 pr=first(current,"pPr")
                 spacing=first(pr,"spacing")
                 if spacing is not None and spacing.get(q("w:lineRule"))=="exact":
@@ -581,11 +657,27 @@ class Engine:
             self.header_parts[key]=(path,root)
         return self.header_parts[key]
 
+    def _orphan_memo_as_point(self, data):
+        idx, start = data
+        end = elem("w:commentRangeEnd", **{"w:id": str(idx)})
+        start.addnext(end)
+        reference = elem("w:r")
+        w(reference, "commentReference", id=idx)
+        end.addnext(reference)
+        self.notice("memo_range_not_closed", "Memo %s kept at its start because the range end is missing" % idx, "warning")
+
+    def _close_story_memos(self, story):
+        for kind, data in story.fields.values():
+            if kind == "comment":
+                self._orphan_memo_as_point(data)
+
     def story_part(self,src,path,parent,depth):
         previous=self.owner
         self.owner=path
         try:
-            self.blocks(src,parent,Story(),depth)
+            story = Story()
+            self.blocks(src, parent, story, depth)
+            self._close_story_memos(story)
         finally:self.owner=previous
 
     def page_number(self,node):
@@ -744,19 +836,25 @@ class Engine:
 
     def convert(self):
         previous_headers={}
+        minima=row_height_bindings.read(self.src.z)
         for index,path in enumerate(self.src.sections):
             checkpoint()
             if self.section is not None:self.section_break()
             self.stats["sections"]+=1
             self.location=path;self.section=elem("w:sectPr");self.header_parts={};self.page_fields={};self._first_unhidden=set()
-            root=xml(self.src.z.read(path))
+            data=self.src.z.read(path)
+            root=xml(data)
+            self.source_minima=row_height_bindings.resolve(minima,path,data,root)
+            self.word_minima=set()
             if self.roundtrip_anchors:
                 self.anchor_part=path
                 self.anchor_paths={node: root.getroottree().getelementpath(node) for node in root.iter("{http://www.hancom.co.kr/hwpml/2011/paragraph}p")}
             tail=final_table_tail(root) if index==len(self.src.sections)-1 else ()
             self.final_body_record_targets=set(tail)
             self.final_body_records={} if tail else None
-            self.blocks(root,self.body,Story())
+            story = Story()
+            self.blocks(root, self.body, story)
+            self._close_story_memos(story)
             for kind in self._first_unhidden:
                 ref=next((n for n in self.section.findall(q("w:"+kind+"Reference")) if n.get(q("w:type"))=="default"),None)
                 if ref is None:ref=previous_headers.get((kind,"default"))
@@ -778,6 +876,12 @@ class Engine:
                     if ref is not None:previous_headers[kind,typ]=deepcopy(ref)
             self.fit_forms()
             if self.final_body_records is not None:self.compact_final_table_blanks(root)
+        if self.thread_fields or "META-INF/hwp-free-comment-threads-v1.json" in self.src.z.namelist():
+            if __package__:
+                from .comment_threads import restore
+            else:
+                from comment_threads import restore
+            restore(self)
         unicode_list_labels(self.styles.numbering)
         unique_style_names(self.styles.style_root)
         self.body.append(self.section)
@@ -788,7 +892,10 @@ class Engine:
 
 @guarded_conversion
 def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLike, *,
-                    accept_revisions: bool=True, strict: bool=False, roundtrip_anchors: bool=False) -> dict:
+                    accept_revisions: bool=True, strict: bool=False, roundtrip_anchors: bool=False,
+                    recalculate_sum=False, preserve_linked_textboxes=False) -> dict:
+    if preserve_linked_textboxes and roundtrip_anchors:
+        raise ValueError("--preserve-linked-textboxes is incompatible with --roundtrip-anchors")
     src=Path(input_path).resolve(strict=True);dest=Path(output_path).resolve()
     if dest.exists():raise FileExistsError(dest)
     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -799,6 +906,12 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
         source=Source(z)
         eng=Engine(source,accept_revisions,roundtrip_anchors)
         eng.convert()
+        if preserve_linked_textboxes:
+            if __package__:
+                from .linked_textboxes import restore_boxes
+            else:
+                from linked_textboxes import restore_boxes
+            restore_boxes(eng)
         if __package__:
             from .source_fonts import add_to_package
         else:
@@ -810,6 +923,12 @@ def convert_to_docx(input_path: str | os.PathLike, output_path: str | os.PathLik
             else:
                 from hwpx_roundtrip import embed_anchors
             embed_anchors(eng, digest(src))
+        if recalculate_sum:
+            if __package__:
+                from .word_sum_bindings import restore as restore_sums
+            else:
+                from word_sum_bindings import restore as restore_sums
+            restore_sums(eng)
         if strict and any(v["severity"] in ("warning","error") for v in eng.issues):
             raise ValueError(f"Strict conversion rejected issues: {eng.issues[-1]}")
         fd,tmp=tempfile.mkstemp(dir=dest.parent,suffix=".docx");os.close(fd)

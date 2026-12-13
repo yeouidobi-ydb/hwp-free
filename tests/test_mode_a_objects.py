@@ -175,6 +175,27 @@ class SyntheticTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.folder.cleanup()
 
+    def test_linked_textbox_notice_requires_a_continuation(self):
+        drawing = '<w:drawing>' + BODY.split('<w:drawing>', 1)[1].split('</w:drawing>', 1)[0] + '</w:drawing>'
+        first = drawing.replace('<wps:txbx>', '<wps:txbx id="1">')
+        second = drawing.replace('id="1" name="Text Box 1"', 'id="2" name="Text Box 2"')
+        before, rest = second.split('<wps:txbx>')
+        after = rest.split('</wps:txbx>')[1]
+        for linked in (True, False):
+            with self.subTest(linked=linked):
+                continuation = (before + '<wps:linkedTxbx id="1" seq="1"/>' + after
+                                if linked else second.replace('상자 안', ''))
+                body = '<w:p><w:r>' + first + continuation + '<w:t>x</w:t></w:r></w:p>'
+                path = Path(self.folder.name) / 'boxes.docx'
+                synthetic_docx(path, body)
+                for rich in (True, False):
+                    warnings = read_docx(path, rich_objects=rich, annotations=True)['diagnostics']
+                    notices = [d for d in warnings if d.get('reason') == 'TEXTBOX_LINK_NOT_APPLIED']
+                    self.assertEqual(len(notices), int(linked))
+                    if linked:
+                        self.assertEqual(notices[0]['feature'], 'linked_textbox')
+                        self.assertTrue(any(d['kind'] == 'unsupported_word_object_skipped' for d in warnings))
+
     def test_default_reader_is_unchanged(self):
         plain = read_docx(self.path)
         self.assertFalse(RICH_KINDS & set(kinds(plain)))
@@ -209,13 +230,60 @@ class SyntheticTests(unittest.TestCase):
 
     def test_link_converts_back_with_its_url_and_text(self):
         main = self.parts['word/document.xml']
-        # The forward converter wraps each run of one field in its own w:hyperlink.
         links = list(main.iter(w('hyperlink')))
-        self.assertEqual(''.join(text(x) for x in links), '굵은 링크')
+        self.assertEqual([text(x) for x in links], ['굵은 링크'])
+        self.assertGreaterEqual(len(links[0].findall(w('r'))), 2)
         rels = self.parts['word/_rels/document.xml.rels']
         targets = {next(r.get('Target') for r in rels if r.get('Id') == x.get('{%s}id' % R)) for x in links}
         self.assertEqual(targets, {'https://example.com/a?b=1'})
         self.assertIn('앞 굵은 링크 뒤내부', text(main))
+
+    def test_adjacent_fields_with_same_url_keep_separate_mixed_script_links(self):
+        path = Path(self.folder.name) / 'adjacent.docx'
+        link = '<w:hyperlink r:id="rLink"><w:r><w:t>%s</w:t></w:r></w:hyperlink>'
+        synthetic_docx(path, '<w:p>' + link % '시험 A1' + link % '시험 A1' + '</w:p>')
+        data, _, _ = build(path)
+        main = forward(data)['word/document.xml']
+        links = list(main.iter(w('hyperlink')))
+        self.assertEqual([text(x) for x in links], ['시험 A1', '시험 A1'])
+        self.assertTrue(all(len(x.findall(w('r'))) > 1 for x in links))
+
+    def test_memo_boundary_inside_a_link_is_not_moved_past_text(self):
+        path = Path(self.folder.name) / 'marked.docx'
+        synthetic_docx(path, '<w:p><w:hyperlink r:id="rLink">'
+                       '<w:r><w:t>앞</w:t></w:r><w:commentRangeStart w:id="0"/>'
+                       '<w:r><w:t>시험 A1</w:t></w:r><w:commentRangeEnd w:id="0"/>'
+                       '<w:r><w:t>뒤</w:t></w:r></w:hyperlink>'
+                       '<w:r><w:commentReference w:id="0"/></w:r></w:p>')
+        data, _, _ = build(path)
+        main = forward(data)['word/document.xml']
+        tags = [w(name) for name in ('hyperlink', 'commentRangeStart', 'commentRangeEnd')]
+        self.assertEqual([(LX.QName(x).localname, text(x)) for x in main.iter(*tags)],
+                         [('hyperlink', '앞'), ('commentRangeStart', ''), ('hyperlink', '시험 A1'),
+                          ('commentRangeEnd', ''), ('hyperlink', '뒤')])
+
+    def test_older_split_link_anchors_still_require_an_exact_projection(self):
+        from hwp_docx_ai.converter_hwpx import Engine
+        from hwp_docx_ai.hwpx_roundtrip import _hash, embed_anchors, roundtrip
+        from hwp_docx_ai.hwpx_xml import Source
+        from hwp_docx_ai.source_fonts import add_to_package
+
+        folder = Path(self.folder.name)
+        template = folder / 'prior.hwpx'
+        template.write_bytes(self.data)
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                docx, out = (folder / ('prior-%s.%s' % (legacy, ext)) for ext in ('docx', 'hwpx'))
+                with ZipFile(template) as archive:
+                    engine = Engine(Source(archive), True, True, legacy_split_links=legacy)
+                    engine.convert()
+                    self.assertEqual(engine.grouped_hyperlinks, not legacy)
+                    add_to_package(engine)
+                    embed_anchors(engine, _hash(self.data))
+                    engine.pkg.save(docx)
+                result = roundtrip(docx, template, out)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(out.read_bytes(), self.data)
 
     def test_memos_convert_back_and_done_is_reported(self):
         main = self.parts['word/document.xml']
@@ -259,6 +327,145 @@ class SyntheticTests(unittest.TestCase):
             self.assertNotIn('Chart/chart1.xml', z.namelist())
             section = z.read('Contents/section0.xml').decode('utf-8')
         self.assertIn('굵은', section)
+
+
+class PublishedAnnotationTests(unittest.TestCase):
+    def test_publication_and_semantic_verification(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'objects.docx'
+            target = path.with_suffix('.hwpx')
+            synthetic_docx(path)
+            report = HW.docx_to_hwpx(path, target)
+            self.assertTrue(report['published'], report)
+            annotations = [w for w in report['warnings'] if w['feature'].startswith(('comment', 'hyperlink'))]
+            self.assertEqual([w['feature'] for w in annotations], ['hyperlink', 'comment_done_state'])
+            self.assertEqual(annotations[0]['anchor'], 'target')
+            parts = forward(target.read_bytes())
+            self.assertEqual(''.join(text(x) for x in parts['word/document.xml'].iter(w('hyperlink'))), '굵은 링크')
+            self.assertEqual([text(x) for x in parts['word/comments.xml']], ['첫 의견', '끝난 의견'])
+
+            with ZipFile(target) as z:
+                original = z.read('Contents/section0.xml')
+                for mutation in ('link', 'memo body', 'memo end'):
+                    with self.subTest(mutation=mutation):
+                        section = LX.fromstring(original)
+                        field = next(e for e in section.iter(hp('fieldBegin')) if e.get('type') == 'MEMO')
+                        if mutation == 'link':
+                            for p in section.iter(hp('stringParam')):
+                                if p.get('name') in ('Command', 'Path') and 'example.com' in (p.text or ''):
+                                    p.text = p.text.replace('example.com', 'example.org')
+                        elif mutation == 'memo body':
+                            next(t for t in field.iter(hp('t')) if t.text).text = '다른 의견'
+                        else:
+                            end = next(e for e in section.iter(hp('fieldEnd')) if e.get('beginIDRef') == field.get('id'))
+                            ctrl = end.getparent()
+                            run = ctrl.getparent()
+                            para = run.getparent()
+                            run.remove(ctrl)
+                            para[-1].append(ctrl)
+                        altered = target.with_name('altered.hwpx')
+                        with ZipFile(altered, 'w') as out:
+                            for entry in z.infolist():
+                                data = LX.tostring(section) if entry.filename == 'Contents/section0.xml' else z.read(entry)
+                                out.writestr(entry, data)
+                        verification = verify_hwpx(altered, source_docx=path)
+                        self.assertFalse(verification['checks']['source_docx_semantics'], verification)
+
+    def test_malformed_comment_falls_back_with_diagnostic(self):
+        body = ('<w:p><w:commentRangeStart w:id="99"/><w:r><w:t>기존 문장</w:t></w:r>'
+                '<w:commentRangeEnd w:id="99"/><w:r><w:commentReference w:id="99"/></w:r></w:p>')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'objects.docx'
+            target = path.with_suffix('.hwpx')
+            synthetic_docx(path, body)
+            report = HW.docx_to_hwpx(path, target)
+            self.assertTrue(report['published'], report)
+            self.assertIn('99', [d.get('id') for d in report['warnings'] if d.get('feature') == 'comment'])
+            self.assertEqual(text(forward(target.read_bytes())['word/document.xml']), '기존 문장')
+
+    def test_word_hyperlink_field_encodings_keep_targets_and_displays(self):
+        body = (
+            '<w:p><w:r><w:t>앞</w:t></w:r>'
+            '<w:fldSimple w:instr=\' HYPERLINK "https://example.com/목 록" \\l "요약" \\o "설명" \'> '
+            '<w:r><w:t>목록</w:t></w:r></w:fldSimple>'
+            '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            '<w:r><w:instrText> HYPER</w:instrText></w:r>'
+            '<w:r><w:instrText>LINK "https://example.com/complex?q=1;2"</w:instrText></w:r>'
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            '<w:r><w:rPr><w:b/></w:rPr><w:t>복합</w:t></w:r>'
+            '<w:r><w:t> 링크</w:t><w:fldChar w:fldCharType="end"/><w:t>뒤</w:t></w:r>'
+            '<w:hyperlink r:id="rLink" w:anchor="section"><w:r><w:t>웹 주소 조각</w:t></w:r></w:hyperlink></w:p>'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'encoded.docx'
+            target = path.with_suffix('.hwpx')
+            synthetic_docx(path, body)
+            report = HW.docx_to_hwpx(path, target)
+            self.assertTrue(report['published'], report)
+            document = forward(target.read_bytes())['word/document.xml']
+            self.assertEqual(text(document), '앞목록복합 링크뒤웹 주소 조각')
+            self.assertEqual(''.join(text(link) for link in document.iter(w('hyperlink'))), '목록복합 링크웹 주소 조각')
+            with ZipFile(target) as archive:
+                section = LX.fromstring(archive.read('Contents/section0.xml'))
+            self.assertEqual([p.text for p in section.iter(hp('stringParam')) if p.get('name') == 'Path'], [
+                'https://example.com/%EB%AA%A9%20%EB%A1%9D#%EC%9A%94%EC%95%BD',
+                'https://example.com/complex?q=1;2', 'https://example.com/a?b=1#section',
+            ])
+
+    def test_unsupported_nested_and_unfinished_hyperlink_fields_keep_only_visible_text(self):
+        begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        sep = '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        body = (
+            '<w:p><w:fldSimple w:instr=\'HYPERLINK \\l "topic"\'><w:r><w:t>문서 내부</w:t></w:r></w:fldSimple>'
+            '<w:fldSimple w:instr=\'HYPERLINK "javascript:unsafe"\'><w:r><w:t>지원하지 않는 주소</w:t></w:r></w:fldSimple>'
+            '<w:fldSimple w:instr=\'HYPERLINK "https://[bad"\'><w:r><w:t>잘못된 주소</w:t></w:r></w:fldSimple></w:p>'
+            f'<w:p>{begin}<w:r><w:instrText>HYPERLINK "https://example.com/outer"</w:instrText></w:r>{sep}'
+            f'<w:r><w:t>바깥</w:t></w:r>{begin}'
+            f'<w:r><w:instrText>HYPERLINK "https://example.com/nested"</w:instrText></w:r>{sep}'
+            f'<w:r><w:t>안쪽</w:t></w:r>{end}<w:r><w:t>끝</w:t></w:r>{end}</w:p>'
+            f'<w:p>{begin}<w:r><w:instrText>HYPERLINK "https://example.com/unfinished"</w:instrText></w:r>{sep}'
+            '<w:r><w:t>끝나지 않은 링크 표시</w:t></w:r></w:p>'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'unsupported.docx'
+            target = path.with_suffix('.hwpx')
+            synthetic_docx(path, body)
+            report = HW.docx_to_hwpx(path, target)
+            self.assertTrue(report['published'], report)
+            features = [w['feature'] for w in report['warnings']]
+            self.assertEqual(features.count('field'), 4)
+            self.assertIn('unclosed_field', features)
+            document = forward(target.read_bytes())['word/document.xml']
+            self.assertEqual(text(document), '문서 내부지원하지 않는 주소잘못된 주소바깥안쪽끝끝나지 않은 링크 표시')
+            self.assertEqual(''.join(text(link) for link in document.iter(w('hyperlink'))), '바깥안쪽끝')
+            with ZipFile(target) as archive:
+                section = LX.fromstring(archive.read('Contents/section0.xml'))
+            self.assertEqual([p.text for p in section.iter(hp('stringParam')) if p.get('name') == 'Path'],
+                             ['https://example.com/outer'])
+
+    def test_equation_fallback_keeps_grouping_and_operator_text(self):
+        ns = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
+        body = (
+            f'<w:p xmlns:m="{ns}"><w:r><w:t>점수=</w:t></w:r><m:oMath>'
+            '<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>'
+            '<m:r><m:t>2×</m:t></m:r>'
+            '<m:f><m:num><m:r><m:t>사업예산-입찰가격</m:t></m:r></m:num>'
+            '<m:den><m:r><m:t>사업예산-60%</m:t></m:r></m:den></m:f>'
+            '</m:e></m:d></m:oMath></w:p>'
+            f'<w:p xmlns:m="{ns}"><m:oMath><m:nary><m:naryPr><m:chr m:val="∑"/>'
+            '</m:naryPr><m:sub/><m:sup/><m:e/></m:nary></m:oMath></w:p>'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'equation.docx'
+            target = path.with_suffix('.hwpx')
+            synthetic_docx(path, body)
+            report = HW.docx_to_hwpx(path, target)
+            self.assertTrue(report['published'], report)
+            self.assertEqual([x['fallback'] for x in report['warnings'] if x['feature'] == 'oMath'],
+                             ['linear_equation_text'] * 2)
+            main = forward(target.read_bytes())['word/document.xml']
+            self.assertEqual([text(p) for p in main.iter(w('p'))], ['점수=[2×(사업예산-입찰가격)/(사업예산-60%)]', '∑'])
 
 
 if __name__ == '__main__':

@@ -397,9 +397,9 @@ class WordSaveRegression(unittest.TestCase):
         self.assertEqual(semantic(document_view(original)), semantic(document_view(changed)))
 
     def test_external_custom_xml_relationship_is_rejected(self):
-        rels = '_rels/.rels'
+        rels = 'word/_rels/document.xml.rels'
         def external(root):
-            rel = next(x for x in root if x.get('Target') == 'customXml/hwpFreeSourceFonts.xml')
+            rel = next(x for x in root if x.get('Target') == '../customXml/hwpFreeSourceFonts.xml')
             rel.set('TargetMode', 'External')
             rel.set('Target', 'https://example.invalid/manifest.xml')
         xml(self.parts, rels, external)

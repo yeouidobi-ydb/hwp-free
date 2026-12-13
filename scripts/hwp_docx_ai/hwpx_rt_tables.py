@@ -5,7 +5,8 @@ apply step; nothing here changes `hwpx_align.py`, `hwpx_roundtrip.py` or
 `hwpx_rt_apply.py`.
 
 * `plan_regrid()` / `apply_regrid()`: Word added, deleted, merged or split
-  columns, or changed column widths, in a table without vertical merges.
+  columns, or changed column widths. Whole columns can pass through
+  existing merged rectangles without breaking the vertical connections.
   The template `hp:tbl` gets Word's column grid; existing cells keep their
   borders, margins and paragraphs.
 * `plan_delete_table()` / `apply_delete_table()`: a whole table deleted in Word.
@@ -152,6 +153,52 @@ def _word_grid(tbl):
     return [_int(col.get(w("w"))) for col in grid.findall(w("gridCol"))] if grid is not None else []
 
 
+def preferred_width_changes(baseline, current):
+    """Count explicit cell preferences ignored when the same grid is kept."""
+    grid = _word_grid(baseline)
+    if not grid or min(grid) <= 0 or grid != _word_grid(current):
+        return 0
+    before, after = _word_rows(baseline), _word_rows(current)
+    if len(before) != len(after):
+        return 0
+
+    def preference(cell):
+        widths = cell.node.findall(w("tcPr") + "/" + w("tcW"))
+        if len(widths) != 1 or _wval(widths[0], "type") != "dxa":
+            return 0
+        return _int(_wval(widths[0], "w"))
+
+    count = 0
+    for left, right in zip(before, after):
+        if (left["end"] != len(grid) or right["end"] != len(grid)
+                or len(left["cells"]) != len(right["cells"])):
+            return 0
+        for a, b in zip(left["cells"], right["cells"]):
+            if (a.start, a.span, a.vmerge) != (b.start, b.span, b.vmerge):
+                return 0
+            old, new = preference(a), preference(b)
+            if old > 0 and new > 0 and abs(old - new) > GRID_TOLERANCE:
+                if abs(new - sum(grid[b.start:b.start + b.span])) > GRID_TOLERANCE:
+                    count += 1
+    return count
+
+
+def fixed_width_shifts(baseline, current):
+    """Signed edge movements for a material redistribution of a fixed grid."""
+    old, new = _word_grid(baseline), _word_grid(current)
+    if len(old) != len(new) or sum(old) != sum(new):
+        return []
+    shifts = [0]
+    moved = False
+    for a, b in zip(old, new):
+        shifts.append(shifts[-1] + b - a)
+        # Two small shifts can move an edge beyond tolerance, or make
+        # a column materially narrower when its edges move toward each other.
+        if max(abs(shifts[-1]), abs(b - a)) > GRID_TOLERANCE:
+            moved = True
+    return shifts if moved else []
+
+
 def _word_rows(tbl, prefix=ANCHOR_PREFIX):
     rows = []
     for tr in tbl.findall(w("tr")):
@@ -225,10 +272,16 @@ def _collect_text(node, out):
 
 # --------------------------------------------------------------------------- template side
 
-def _template_rows(tbl):
+def _template_rows(tbl, brows):
     rows = []
-    for ri, tr in enumerate(tbl.findall(h("tr"))):
-        cells = []
+    trs = tbl.findall(h("tr"))
+    if len(trs) != len(brows):
+        raise _Refuse(TABLE_REGRID_UNSUPPORTED, "row count differs from the template")
+    active = []
+    for ri, tr in enumerate(trs):
+        # Word repeats a vertically merged cell in every occupied row. Use
+        # a virtual slot for matching and width calculations, never for output.
+        cells = [dict(c, vmerge="continue") for c in active]
         for tc in tr.findall(h("tc")):
             addr, span, size = tc.find(h("cellAddr")), tc.find(h("cellSpan")), tc.find(h("cellSz"))
             if addr is None or span is None or size is None:
@@ -238,12 +291,15 @@ def _template_rows(tbl):
             if not all(v.isdigit() for v in values):
                 raise _Refuse(TABLE_REGRID_UNSUPPORTED, "template cell geometry is not numeric")
             col, row, cs, rs, width, height = (int(v) for v in values)
-            if rs != 1:
-                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "table has vertically merged cells")
-            if row != ri or cs < 1:
+            if row != ri or cs < 1 or rs < 1 or ri + rs > len(trs):
                 raise _Refuse(TABLE_REGRID_UNSUPPORTED, "template cell address does not match its row")
-            cells.append({"tc": tc, "col": col, "span": cs, "width": width, "height": height})
+            cells.append({"tc": tc, "col": col, "span": cs, "width": width, "height": height,
+                          "end": ri + rs, "vmerge": "restart" if rs > 1 else None})
         cells.sort(key=lambda c: c["col"])
+        if [(c["col"], c["span"], c["vmerge"]) for c in cells] != [
+                (c.start, c.span, c.vmerge) for c in brows[ri]["cells"]]:
+            raise _Refuse(TABLE_REGRID_UNSUPPORTED, "template row %d does not match the prepared row" % ri)
+        active = [c for c in cells if c["end"] > ri + 1]
         rows.append(cells)
     return rows
 
@@ -289,6 +345,89 @@ def _cell_has_content(tc):
 
 # --------------------------------------------------------------------------- regrid plan
 
+def recover_deleted_column_marks(baseline, current, records):
+    """Drop only Word's crossed pair of zero-length bookmarks after a column deletion.
+
+    Called on the comparison copy before normalization reorders bookmark ends.
+    Every other row must independently identify the same removed column.
+    """
+    old = list(baseline.iter(w("tbl")))
+    new = list(current.iter(w("tbl")))
+    if len(old) != len(new):
+        return
+    empty = {r["name"] for r in records if r.get("kind") == "empty"}
+    names = Counter(m.get(w("name")) for m in current.iter(w("bookmarkStart")))
+    starts = Counter(m.get(w("id")) for m in current.iter(w("bookmarkStart")))
+    ends = Counter(m.get(w("id")) for m in current.iter(w("bookmarkEnd")))
+    for bt, ct in zip(old, new):
+        bg, cg = _word_grid(bt), _word_grid(ct)
+        if not cg or len(bg) != len(cg) + 1 or min(bg + cg) <= 0:
+            continue
+        before, after = _word_rows(bt), _word_rows(ct)
+        if len(before) != len(after) or len(before) < 2:
+            continue
+        pair = _empty_column_pair(bg, cg, before, after, names, empty)
+        if pair is not None:
+            a, b, c = pair
+            if all(starts[m.get(w("id"))] == ends[m.get(w("id"))] == 1 for m in (a, b)):
+                for mark in (a, c):
+                    mark.getparent().remove(mark)
+
+
+def _empty_column_pair(bg, cg, before, after, names, empty):
+    extra = []
+    for rows, grid in ((before, bg), (after, cg)):
+        for i, row in enumerate(rows):
+            if row["before"] or row["after"] or len(row["cells"]) != len(grid):
+                return
+            for j, cell in enumerate(row["cells"]):
+                width = cell.node.find(w("tcPr") + "/" + w("tcW"))
+                if (cell.span != 1 or cell.vmerge or _wval(width, "type") != "dxa"
+                        or _int(_wval(width, "w")) != grid[j]):
+                    return
+                if rows is after and len(cell.anchors) == 2:
+                    extra.append((i, j))
+                elif len(cell.anchors) != 1:
+                    return
+    if len(extra) != 1:
+        return
+    ri, col = extra[0]
+    if bg[:col] + bg[col + 1:] != cg:
+        return
+    for i, (old, new) in enumerate(zip(before, after)):
+        cells = old["cells"]
+        removed = next(iter(cells[col].anchors))
+        if names[removed] != int(i == ri):
+            return
+        for j, current in enumerate(new["cells"]):
+            kept = cells[j + (j >= col)].anchors
+            if any(names[n] != 1 for n in kept):
+                return
+            expected = kept | {removed} if (i, j) == (ri, col) else kept
+            if current.anchors != expected:
+                return
+    left, right = before[ri]["cells"][col:col + 2]
+    target = after[ri]["cells"][col]
+    if (not target.anchors <= empty or any(_word_cell_texts(c.node) != [""]
+                                           for c in (left, right, target))):
+        return
+    p = target.node.find(w("p"))
+    marks = [n for n in p if n.tag != w("pPr")]
+    # A freshly prepared blank can still have its empty text run.
+    if len(marks) == 5:
+        r = marks[2]
+        if (r.tag == w("r") and len(r) == 1 and r[0].tag == w("t")
+                and not len(r[0]) and not r[0].text):
+            marks.pop(2)
+    if [m.tag for m in marks] != [w("bookmarkStart")]*2 + [w("bookmarkEnd")]*2:
+        return
+    a, b, c, d = marks
+    if (a.get(w("name")) in left.anchors and b.get(w("name")) in right.anchors
+            and a.get(w("id")) and b.get(w("id")) and a.get(w("id")) != b.get(w("id"))
+            and a.get(w("id")) == c.get(w("id")) and b.get(w("id")) == d.get(w("id"))):
+        return a, b, c
+
+
 def plan_regrid(template_tbl, baseline_w_tbl, current_w_tbl, anchor_cells=None, *, text_width=None,
                 anchor_prefix=ANCHOR_PREFIX):
     """Plan Word's column edit of one table; RegridPlan or Refusal.
@@ -300,9 +439,9 @@ def plan_regrid(template_tbl, baseline_w_tbl, current_w_tbl, anchor_cells=None, 
     position between anchored cells. `text_width` (HWPUNIT, see
     `section_text_width`) enables the TABLE_WIDTH_EXCEEDS_TEXT_AREA warning.
 
-    Supported: rowSpan 1 everywhere, the same number of rows, no gridBefore/
-    gridAfter, and one kind of edit per table (add/split, delete or merge;
-    width changes may accompany any of them).
+    Requires the same number of rows, no gridBefore/gridAfter, and one
+    kind of edit per table. In a vertically merged grid, adding or deleting
+    a column must explain the same change in every row.
     """
     try:
         return _plan_regrid(template_tbl, baseline_w_tbl, current_w_tbl, anchor_cells, text_width, anchor_prefix)
@@ -311,12 +450,11 @@ def plan_regrid(template_tbl, baseline_w_tbl, current_w_tbl, anchor_cells=None, 
 
 
 def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
-    trows = _template_rows(st)
     bgrid, cgrid = _word_grid(bt), _word_grid(ct)
     brows, crows = _word_rows(bt, prefix), _word_rows(ct, prefix)
     if not bgrid or not cgrid or any(x <= 0 for x in bgrid + cgrid):
         raise _Refuse(TABLE_REGRID_UNSUPPORTED, "table grid is missing or not positive")
-    if not (len(trows) == len(brows) == len(crows)) or not trows:
+    if len(brows) != len(crows) or not brows:
         raise _Refuse(TABLE_REGRID_UNSUPPORTED, "row count changed or differs from the template")
     count = _int(st.get("colCnt"), -1)
     if count != len(bgrid):
@@ -327,11 +465,7 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
                 raise _Refuse(TABLE_REGRID_UNSUPPORTED, "%s row %d leaves grid columns uncovered" % (label, ri))
             if row["end"] != len(grid):
                 raise _Refuse(TABLE_REGRID_UNSUPPORTED, "%s row %d does not cover the grid" % (label, ri))
-            if any(c.vmerge is not None for c in row["cells"]):
-                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "table has vertically merged cells")
-    for ri, (tcells, brow) in enumerate(zip(trows, brows)):
-        if [(c["col"], c["span"]) for c in tcells] != [(c.start, c.span) for c in brow["cells"]]:
-            raise _Refuse(TABLE_REGRID_UNSUPPORTED, "template row %d does not match the prepared row" % ri)
+    trows = _template_rows(st, brows)
 
     where = {}
     if anchor_cells is not None:
@@ -345,7 +479,23 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
                         raise _Refuse(TABLE_REGRID_AMBIGUOUS, "anchor %s appears in two cells" % name)
                     where[name] = (r, j)
 
-    targets = [_match_row(ri, brow["cells"], crow["cells"], where) for ri, (brow, crow) in enumerate(zip(brows, crows))]
+    projected = None
+    if abs(len(cgrid) - len(bgrid)) == 1 and any(c.vmerge for rows in (brows, crows)
+                                                for row in rows for c in row["cells"]):
+        projected = _project_column(trows, brows, crows, bgrid, cgrid, where)
+    if projected is not None:
+        targets, new_merges = projected
+    else:
+        new_merges = {}
+        insertion = _anchored_insertion(brows, crows, where) if len(cgrid) == len(bgrid) + 1 else None
+        targets = [_match_row(ri, brow["cells"], crow["cells"], where, insertion)
+                   for ri, (brow, crow) in enumerate(zip(brows, crows))]
+        if any(c.vmerge for row in brows for c in row["cells"]):
+            _check_vertical_columns(brows, crows, targets)
+        elif (len(bgrid) == len(cgrid) + 1 and
+              all(c.span == 1 and not c.vmerge for row in brows + crows for c in row["cells"])):
+            if any(t != targets[0] for t in targets[1:]):
+                raise _Refuse(TABLE_REGRID_AMBIGUOUS, "different columns removed in different rows")
 
     # Column correspondence (baseline column -> current column) from one-to-one cell pairs.
     bmap = {}
@@ -387,10 +537,12 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
     for ri, (tcells, brow, crow, target) in enumerate(zip(trows, brows, crows, targets)):
         out = []
         for j, cell in enumerate(crow["cells"]):
+            if cell.vmerge == "continue":
+                continue
             src = [i for i, t in enumerate(target) if t == j]
             out.append({"col": cell.start, "span": cell.span, "sources": [tcells[i]["tc"] for i in src],
                         "baseline": [brow["cells"][i].node for i in src], "current": cell.node})
-        gone = [i for i, t in enumerate(target) if t is None]
+        gone = [i for i, t in enumerate(target) if t is None and tcells[i]["vmerge"] != "continue"]
         for i in gone:
             removed.append(tcells[i]["tc"])
             b = brow["cells"][i]
@@ -406,8 +558,11 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
         new_rows.append(len(fresh))
         for k in fresh:
             o = out[k]
-            left = next((out[x] for x in range(k - 1, -1, -1) if out[x]["sources"]), None)
-            right = next((out[x] for x in range(k + 1, len(out)) if out[x]["sources"]), None)
+            # Cloning a vertical origin would duplicate its rowSpan and total height.
+            left = next((out[x] for x in range(k - 1, -1, -1) if out[x]["sources"] and
+                         out[x]["sources"][-1].find(h("cellSpan")).get("rowSpan", "1") == "1"), None)
+            right = next((out[x] for x in range(k + 1, len(out)) if out[x]["sources"] and
+                          out[x]["sources"][0].find(h("cellSpan")).get("rowSpan", "1") == "1"), None)
             if left is not None:
                 proto, base = left["sources"][-1], left["baseline"][-1]
             elif right is not None:
@@ -421,21 +576,32 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
             if sub is None or not any(_safe_text_paragraph(p) for p in sub.findall(h("p"))):
                 raise _Refuse(TABLE_REGRID_UNSUPPORTED, "the cell to copy in row %d has no plain paragraph" % ri)
             o.update(prototype=proto, baseline=[base], texts=texts or [""])
+            if (ri, o["col"]) in new_merges:
+                o["row_span"], o["height"] = new_merges[ri, o["col"]]
         rows_out.append(out)
 
     kinds = {k for k, on in (("new", any(new_rows)), ("merge", merged), ("delete", deleted)) if on}
     if len(kinds) > 1:
         raise _Refuse(TABLE_REGRID_UNSUPPORTED, "several kinds of cell edits in one table: " + ", ".join(sorted(kinds)))
+    shifts = fixed_width_shifts(bt, ct) if not kinds else []
+    if shifts and None not in tpos:
+        # Apply every offset together. Rounding individual widths or keeping
+        # only the larger changes can move the outer edge of a fixed table.
+        edges = [x + round(dx * 5 * ratio) for x, dx in zip(tpos, shifts)]
+        widths = [b - a for a, b in zip(edges, edges[1:])]
+        if min(widths) <= 0:
+            raise _Refuse(TABLE_REGRID_UNSUPPORTED, "moved edges do not define positive template widths")
+        changed = True
     if "new" in kinds:
         grew = sum(cgrid) - sum(bgrid) > GRID_TOLERANCE
         same = len(set(new_rows)) == 1 and len(cgrid) == len(bgrid) + new_rows[0]
-        kind = "add_col" if same and grew else "split_h"
+        kind = "add_col" if projected is not None or (same and grew) else "split_h"
     elif "merge" in kinds:
         kind = "merge_h"
     elif "delete" in kinds:
         kind = "del_col"
     elif changed or len(cgrid) != len(bgrid) or any(
-            [(o["col"], o["span"]) for o in out] != [(c["col"], c["span"]) for c in tcells]
+            [(o["col"], o["span"]) for o in out] != [(c["col"], c["span"]) for c in tcells if c["vmerge"] != "continue"]
             for out, tcells in zip(rows_out, trows)):
         kind = "width_only"
     else:
@@ -452,14 +618,167 @@ def _plan_regrid(st, bt, ct, anchor_cells, text_width, prefix):
     return plan
 
 
-def _match_row(ri, bcells, ccells, where):
+def _check_continuation(cell, row, original=None):
+    if (_word_cell_texts(cell.node) != [""] or cell.anchors or
+            (original is not None and _diff(_cell_props(original.node.find(w("tcPr"))),
+                                            _cell_props(cell.node.find(w("tcPr")))))):
+        raise _Refuse(TABLE_REGRID_UNSUPPORTED, "edited vertical continuation in row %d" % row)
+
+
+def _check_merge_width(cell, grid):
+    prefs = cell.node.findall(w("tcPr") + "/" + w("tcW"))
+    if (len(prefs) != 1 or _wval(prefs[0], "type") != "dxa" or
+            _int(_wval(prefs[0], "w")) != sum(grid[cell.start:cell.start + cell.span])):
+        raise _Refuse(TABLE_REGRID_UNSUPPORTED, "merged column width differs from the grid")
+
+
+def _project_column(trows, brows, crows, bgrid, cgrid, where):
+    """Remove one column from the wider grid and prove the narrower grid is identical.
+
+    A row cutting through a horizontal span cannot establish the edit position.
+    Use an independently identifiable ordinary cell or merge origin in another
+    row. Never infer a lost column just from an absent continuation bookmark.
+    """
+    adding = len(cgrid) > len(bgrid)
+    wide, narrow, grid = (crows, brows, cgrid) if adding else (brows, crows, bgrid)
+    retained = set(where.values())
+    column = None
+    for ri, (large, small) in enumerate(zip(wide, narrow)):
+        if len(large["cells"]) != len(small["cells"]) + 1:
+            continue
+        candidates = [c.start for j, c in enumerate(large["cells"])
+                      if c.span == 1 and c.vmerge != "continue" and
+                      ((ri, j) not in retained if adding else c.anchors and c.anchors.isdisjoint(where))]
+        if len(candidates) == 1:
+            column = candidates[0]
+            break
+    if column is None:
+        return None
+
+    targets, new_merges = [], {}
+    origin = None
+    for ri, (large, small) in enumerate(zip(wide, narrow)):
+        target = [None] * len(brows[ri]["cells"])
+        k = 0
+        marker = None
+        for j, cell in enumerate(large["cells"]):
+            crosses = cell.start <= column < cell.start + cell.span
+            if crosses and (cell.vmerge or cell.span > 1):
+                _check_merge_width(cell, grid)
+            if crosses and cell.span == 1:
+                if adding and ((ri, j) in retained or cell.anchors):
+                    raise _Refuse(TABLE_REGRID_AMBIGUOUS, "inserted column contains an existing anchor")
+                if not adding and not cell.anchors.isdisjoint(where):
+                    raise _Refuse(TABLE_REGRID_AMBIGUOUS, "deleted column still has an anchor")
+                if not adding and cell.vmerge == "restart" and _word_cell_texts(cell.node) is None:
+                    raise _Refuse(TABLE_REGRID_UNSUPPORTED, "removed vertical merge holds protected content")
+                marker = cell.vmerge
+                if marker == "continue":
+                    _check_continuation(cell, ri)
+                continue
+            if k >= len(small["cells"]):
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "inconsistent column edit in row %d" % ri)
+            other = small["cells"][k]
+            if (cell.span - int(crosses), cell.vmerge) != (other.span, other.vmerge):
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "inconsistent merged rectangle in row %d" % ri)
+            if crosses:
+                _check_merge_width(other, bgrid if adding else cgrid)
+            old, new, bi, ci = (other, cell, k, j) if adding else (cell, other, j, k)
+            if old.anchors and {where[a] for a in old.anchors if a in where} != {(ri, ci)}:
+                raise _Refuse(TABLE_REGRID_AMBIGUOUS, "different column edits across a vertical merge")
+            if old.vmerge == "continue":
+                _check_continuation(new, ri, old)
+            target[bi] = ci
+            k += 1
+        if k != len(small["cells"]):
+            raise _Refuse(TABLE_REGRID_UNSUPPORTED, "inconsistent column edit in row %d" % ri)
+        targets.append(target)
+        if marker == "continue":
+            if origin is None:
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "orphan vertical continuation in new column")
+        else:
+            if marker not in (None, "restart"):
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "invalid vertical merge marker")
+            origin = ri if marker == "restart" else None
+        if origin is not None and adding:
+            height = max((c["height"] for c in trows[ri] if c["vmerge"] is None), default=0)
+            if height <= 0:
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "cannot determine merged column height")
+            span, total = new_merges.get((origin, column), (0, 0))
+            new_merges[origin, column] = (span + 1, total + height)
+    if any(span < 2 for span, _ in new_merges.values()):
+        raise _Refuse(TABLE_REGRID_UNSUPPORTED, "vertical restart without continuation")
+    return targets, new_merges
+
+
+def _check_vertical_columns(brows, crows, targets):
+    """A single column mapping must explain every row, including continuations."""
+    previous = None
+    for ri, (brow, crow, target) in enumerate(zip(brows, crows, targets)):
+        used = set()
+        mapping = []
+        for old, j in zip(brow["cells"], target):
+            if j is None:
+                if old.span != 1 or old.vmerge:
+                    raise _Refuse(TABLE_REGRID_UNSUPPORTED, "cannot remove a merged cell")
+                mapping.append(None)
+                continue
+            new = crow["cells"][j]
+            if j in used or (old.span, old.vmerge) != (new.span, new.vmerge):
+                raise _Refuse(TABLE_REGRID_UNSUPPORTED, "merged cell geometry changed in row %d" % ri)
+            used.add(j)
+            mapping.extend(range(new.start, new.start + new.span))
+            if old.vmerge == "continue":
+                _check_continuation(new, ri, old)
+        if any(c.span != 1 or c.vmerge for j, c in enumerate(crow["cells"]) if j not in used):
+            raise _Refuse(TABLE_REGRID_UNSUPPORTED, "new column contains merged cells")
+        if previous is not None and mapping != previous:
+            raise _Refuse(TABLE_REGRID_AMBIGUOUS, "different column edits across a vertical merge")
+        previous = mapping
+
+
+def _anchored_insertion(brows, crows, where):
+    """Find one inserted column witnessed by fully bookmarked, unmerged rows."""
+    columns = set()
+    for ri, (brow, crow) in enumerate(zip(brows, crows)):
+        old, new = brow["cells"], crow["cells"]
+        if len(new) != len(old) + 1 or any(c.span != 1 or c.vmerge for c in old + new):
+            continue
+        missing = [j for j, cell in enumerate(new) if not cell.anchors]
+        if len(missing) == 1 and all(cell.anchors and
+                all(where.get(a) == (ri, i + (i >= missing[0])) for a in cell.anchors)
+                for i, cell in enumerate(old)):
+            columns.add(missing[0])
+    return next(iter(columns)) if len(columns) == 1 else None
+
+
+def _same_column_break_cell(old, new):
+    # Break paragraphs do not have a text bookmark. Require the original
+    # content and break, including its position in the paragraph, unchanged.
+    if not any(b.get(w("type")) == "column" for b in old.iter(w("br"))):
+        return False
+    return _canon(old) == _canon(new) and list(old.itertext()) == list(new.itertext())
+
+
+def _match_row(ri, bcells, ccells, where, insertion=None):
     """Current cell index for each baseline cell of a row (None: removed)."""
     n, m = len(bcells), len(ccells)
     target = [None] * n
+    # A continuation normally has no bookmark. Its order among vertical
+    # merges is fixed; the later whole-column check also verifies its position.
+    vertical = [(j, c.vmerge) for j, c in enumerate(ccells) if c.vmerge]
+    if [c.vmerge for c in bcells if c.vmerge] != [v for _, v in vertical]:
+        raise _Refuse(TABLE_REGRID_UNSUPPORTED, "vertical merge structure changed in row %d" % ri)
+    markers = iter(vertical)
     vanished = set()   # every anchor of the cell is gone: the cell was deleted
     for i, b in enumerate(bcells):
         hits = {where[a] for a in b.anchors if a in where}
-        if b.anchors and not hits:
+        if b.vmerge:
+            j, _ = next(markers)
+            if b.anchors and hits != {(ri, j)}:
+                raise _Refuse(TABLE_REGRID_AMBIGUOUS, "vertical merge anchor moved in row %d" % ri)
+            target[i] = j
+        elif b.anchors and not hits:
             vanished.add(i)
         if any(r != ri for r, _ in hits):
             raise _Refuse(TABLE_REGRID_AMBIGUOUS, "row %d: text of cell %d moved to another row" % (ri, i))
@@ -488,6 +807,15 @@ def _match_row(ri, bcells, ccells, where):
             for i, j in zip(bgap, cgap):
                 target[i] = j
         elif cgap:
+            if (len(bgap) == 1 and len(cgap) == 2 and insertion in cgap and m == n + 1
+                    and not vanished and all(c.span == 1 and not c.vmerge for c in bcells + ccells)
+                    and all(not ccells[j].anchors for j in cgap)):
+                i = bgap[0]
+                j = i + (i >= insertion)
+                if (j in cgap and j != insertion and _same_column_break_cell(bcells[i].node, ccells[j].node)
+                        and ccells[insertion].node.find(".//" + w("br")) is None):
+                    target[i] = j
+                    continue
             raise _Refuse(TABLE_REGRID_AMBIGUOUS, "row %d: cells without anchors cannot be matched" % ri)
     return target
 
@@ -521,6 +849,105 @@ def _prepare_clone(p):
             p.set(attr, "0")
 
 
+def inherited_form_height(heights, original, inserted, source_row):
+    """Keep the template height when Word copies a compacted minimum exactly."""
+    explicit = heights.get(inserted)
+    if not explicit or explicit[1] or heights.get(original) != explicit:
+        return False
+    return compacted_form_row(heights, original, source_row)
+
+
+def compacted_form_row(heights, original, source_row):
+    explicit = heights.get(original)
+    if not explicit or explicit[1]:
+        return False
+    sizes = {size.get('height') for size in source_row.findall(h('tc') + '/' + h('cellSz'))}
+    if len(sizes) != 1:
+        return False
+    value = sizes.pop()
+    if not value or not value.isdecimal() or len(value) > 9:
+        return False
+    # A row compacted by fit_form_height will shrink again on re-export.
+    # Plain unit rounding and explicit custom heights keep the normal path.
+    raw = round(int(value) / 5)
+    return explicit[0] < raw * 5 and any(explicit[0] == round(raw * ratio) * 5 for ratio in (.88, .82))
+
+
+def inserted_run_context(baseline, edited, view):
+    """Index rich paragraphs before document_view nodes are rearranged."""
+    if sum(1 for _ in edited.iter(w('tr'))) <= sum(1 for _ in baseline.iter(w('tr'))):
+        return None
+    rich, plain = list(edited.iter(w('p'))), list(view.iter(w('p')))
+    if len(rich) != len(plain):
+        return None
+    original = {b.get(w('name')): b.getparent() for b in baseline.iter(w('bookmarkStart'))}
+    return original, dict(zip(plain, rich))
+
+
+def _inherit_single_run(p, word_p, context, anchor):
+    # Word can type a whole new heading using only the donor's prefix
+    # style. Do not carry over the donor's bold suffix by character offset.
+    if not context or not anchor:
+        return
+    runs = p.findall(h('run'))
+    if (len(runs) != 2 or not runs[0].get('charPrIDRef')
+            or runs[0].get('charPrIDRef') == runs[1].get('charPrIDRef')
+            or any(len(r) != 1 or r[0].tag != h('t') or len(r[0]) or not r[0].text for r in runs)):
+        return
+    old, new = context[0].get(anchor), context[1].get(word_p)
+    if old is None or new is None or any(c.tag not in (w('pPr'), w('r')) for c in new):
+        return
+    before, after = old.findall(w('r')), new.findall(w('r'))
+    if len(after) != 1 or len(before) < 2:
+        return
+    for r in before + after:
+        if (len(r) != 2 or r[0].tag != w('rPr') or len(r[0]) != 1 or r[0][0].tag != w('rStyle')
+                or not r[0][0].get(w('val')) or r[1].tag != w('t') or len(r[1])):
+            return
+    style = after[0][0][0].get(w('val'))
+    suffix = {r[0][0].get(w('val')) for r in before[1:]}
+    if (before[0][0][0].get(w('val')) == style and len(suffix) == 1 and style not in suffix
+            and before[0][1].text == runs[0][0].text
+            and after[0][1].text == runs[0][0].text + runs[1][0].text):
+        runs[1].set('charPrIDRef', runs[0].get('charPrIDRef'))
+
+
+def prepare_inserted_cell_paragraph(p, word_p, additions=None, *, context=None, anchor=None):
+    """Do not inherit breaks from the template cell. Honor an explicit Word page break."""
+    _inherit_single_run(p, word_p, context, anchor)
+    _prepare_clone(p)
+    if word_p is not None and _on(word_p.find(w("pPr") + "/" + w("pageBreakBefore"))):
+        p.set("pageBreak", "1")
+    elif additions is not None:
+        additions.clear_inherited_page_break(p)
+
+
+_HIDDEN_FORM_CONTROLS = frozenset(h(n) for n in ("radioBtn", "edit", "btn", "comboBox", "listBox"))
+
+
+def removable_row_control(node):
+    return (node.tag in _HIDDEN_FORM_CONTROLS
+            and node.get("printable", "1").lower() in ("0", "false"))
+
+
+def can_clone_row_paragraph(p):
+    """Only validated text and objects explicitly removed from the new row."""
+    for run in p:
+        if run.tag == h("linesegarray"):
+            continue
+        if run.tag != h("run"):
+            return False
+        for item in run:
+            if item.tag == h("t"):
+                if any(child.tag != h("fwSpace") and not (
+                        child.tag == h("lineBreak") and not child.attrib and not len(child)
+                        and not child.text) for child in item):
+                    return False
+            elif item.tag not in (h("equation"), h("checkBtn")) and not removable_row_control(item):
+                return False
+    return True
+
+
 def _strip_layout(tc):
     sub = tc.find(h("subList"))
     for p in (sub.findall(h("p")) if sub is not None else ()):
@@ -528,7 +955,17 @@ def _strip_layout(tc):
             p.remove(lines)
 
 
-def apply_regrid(template_tbl, plan, resources=None, *, write_text=None):
+def reset_cloned_cell_identity(tc):
+    """Keep appearance without copying a form name or text-container links."""
+    tc.set("name", "")
+    sub = tc.find(h("subList"))
+    sub.set("id", "")
+    for attr in ("linkListIDRef", "linkListNextIDRef", "hasTextRef", "hasNumRef"):
+        if attr in sub.attrib:
+            sub.set(attr, "0")
+
+
+def apply_regrid(template_tbl, plan, resources=None, *, write_text=None, additions=None):
     """Apply a RegridPlan to its template hp:tbl (in place). Returns statistics.
 
     `write_text(paragraph, text) -> bool` writes a new cell's text into a
@@ -545,18 +982,24 @@ def apply_regrid(template_tbl, plan, resources=None, *, write_text=None):
         for cell in cells:
             if not cell["sources"]:
                 tc = copy.deepcopy(cell["prototype"])
+                reset_cloned_cell_identity(tc)
                 sub = tc.find(h("subList"))
                 proto = next(p for p in sub.findall(h("p")) if _safe_text_paragraph(p))
                 for p in sub.findall(h("p")):
                     sub.remove(p)
-                for text in cell["texts"]:
+                word_paragraphs = cell["current"].findall(w("p"))
+                for index, text in enumerate(cell["texts"]):
                     p = copy.deepcopy(proto)
-                    _prepare_clone(p)
+                    word_p = word_paragraphs[index] if index < len(word_paragraphs) else None
+                    prepare_inserted_cell_paragraph(p, word_p, additions)
                     if not writer(p, text):
                         raise ValueError("new cell text could not be written")
                     if resources is not None and hasattr(resources, "next_paragraph_id"):
                         p.set("id", str(resources.next_paragraph_id()))
                     sub.append(p)
+                if "row_span" in cell:
+                    tc.find(h("cellSpan")).set("rowSpan", str(cell["row_span"]))
+                    tc.find(h("cellSz")).set("height", str(cell["height"]))
                 stats["cells_added"] += 1
             else:
                 tc = cell["sources"][0]
@@ -733,6 +1176,8 @@ def _shade(el):
     color = (_wval(el, "color", "auto") or "auto").upper()
     if pattern in ("clear", "nil") and fill == "AUTO":
         return None
+    if pattern == "solid":
+        return ("clear", color if color != "AUTO" else "000000", "AUTO")
     return (pattern, fill, color)
 
 
@@ -910,21 +1355,89 @@ def classify_property_changes(bt, ct):
 
 # --------------------------------------------------------------------------- property ops
 
-def _cell_pairs(bt, ct, plan):
-    """[(row, cell index in the output row, baseline w:tc, current w:tc)]."""
-    if plan is not None:
-        return [(ri, k, cell["baseline"][0], cell["current"])
-                for ri, cells in enumerate(plan.rows) for k, cell in enumerate(cells) if cell["baseline"]]
-    brows, crows = bt.findall(w("tr")), ct.findall(w("tr"))
-    if len(brows) != len(crows):
+def _owners(tbl):
+    """Physical HWPX cell order, with every Word fragment attached to its origin."""
+    active, owners = {}, {}
+    for ri, row in enumerate(_word_rows(tbl, prefix="\0")):
+        following, k = {}, 0
+        for cell in row["cells"]:
+            key = (cell.start, cell.span)
+            if cell.vmerge == "continue":
+                if key not in active:
+                    return None
+                owner = active[key]
+            elif cell.vmerge in (None, "restart"):
+                owner = {"row": ri, "cell": k, "col": cell.start, "colspan": cell.span, "nodes": []}
+                owners[cell.node] = owner
+                k += 1
+            else:
+                return None
+            owner["nodes"].append(cell.node)
+            if cell.vmerge:
+                following[key] = owner
+        active = following
+    return owners
+
+
+def _cell_pairs(bt, ct, plan, owners):
+    """Pair only origins. Continuations never consume a physical HWPX slot."""
+    if owners is None:
         return None
-    pairs = []
-    for ri, (a, b) in enumerate(zip(brows, crows)):
-        acells, bcells = a.findall(w("tc")), b.findall(w("tc"))
-        if len(acells) != len(bcells):
+    if plan is not None:
+        pairs = [(ri, k, cell["baseline"][0], cell["current"])
+                 for ri, cells in enumerate(plan.rows) for k, cell in enumerate(cells) if cell["baseline"]]
+        if any(cc not in owners or (owners[cc]["row"], owners[cc]["cell"]) != (ri, k)
+               for ri, k, _, cc in pairs):
             return None
-        pairs.extend((ri, k, x, y) for k, (x, y) in enumerate(zip(acells, bcells)))
-    return pairs
+        return pairs
+    if _occupancy(bt) != _occupancy(ct):
+        return None
+    before = _owners(bt)
+    if before is None:
+        return None
+    return [(o["row"], o["cell"], bc, cc) for bc, (cc, o) in zip(before, owners.items())]
+
+
+def _simple_style(pr, border_tag):
+    if pr is None:
+        return True
+    shade = pr.find(w("shd"))
+    if shade is not None:
+        pattern = _wval(shade, default="clear")
+        color = _wval(shade, "color" if pattern == "solid" else "fill", "auto")
+        if pattern not in ("clear", "nil", "solid") or not re.fullmatch(r"auto|[0-9a-fA-F]{6}", color):
+            return False
+    borders = pr.find(w(border_tag))
+    return borders is None or all(_wval(e, default="none") in (
+        "none", "nil", "single", "dashed", "dotted", "double", "dotDash", "dotDotDash", "wave",
+        "thinThickSmallGap", "thickThinSmallGap", "thinThickThinSmallGap", "doubleWave")
+        and _int(_wval(e, "space"), 0) == 0 for e in borders)
+
+
+def _compatible_fragments(owner):
+    """One HWPX cell can have one fill and one style per outside edge."""
+    cells = owner["nodes"]
+    if len(cells) == 1:
+        return True
+    first = _cell_props(cells[0].find(w("tcPr")))
+    last = _cell_props(cells[-1].find(w("tcPr")))
+    bottom = last.get("tcBorders", {}).get("bottom")
+    for node in cells[:-1]:
+        edge = _cell_props(node.find(w("tcPr"))).get("tcBorders", {}).get("bottom")
+        if bottom and edge and edge != ("none",) and edge != bottom:
+            return False
+    for node in cells[1:]:
+        pr = node.find(w("tcPr"))
+        other = _cell_props(pr)
+        if ("shd" in other and first.get("shd") != other["shd"]) or not _simple_style(pr, "tcBorders"):
+            return False
+        edges = other.get("tcBorders", {})
+        for side in ("left", "right", "tr2bl", "tl2br", "top"):
+            if side == "top" and edges.get(side) == ("none",):
+                continue
+            if side in edges and edges[side] != first.get("tcBorders", {}).get(side):
+                return False
+    return True
 
 
 def table_property_ops(bt_w_tbl, ct_w_tbl, template_tbl, pool=None, *, plan=None):
@@ -939,18 +1452,51 @@ def table_property_ops(bt_w_tbl, ct_w_tbl, template_tbl, pool=None, *, plan=None
     the caller to report; Word's re-save noise is not listed.
     """
     ops, unmapped = [], []
-    pairs = _cell_pairs(bt_w_tbl, ct_w_tbl, plan)
+    owners = _owners(ct_w_tbl)
+    pairs = _cell_pairs(bt_w_tbl, ct_w_tbl, plan, owners)
     if pairs is None:
         return [], ["table:structure"]
+    if plan is None:
+        counts = Counter(r for r, _, _, _ in pairs)
+        if [len(r.findall(h("tc"))) for r in template_tbl.findall(h("tr"))] != [
+                counts[i] for i in range(len(ct_w_tbl.findall(w("tr"))))]:
+            return [], ["table:unmapped cells"]
     bpr, cpr = bt_w_tbl.find(w("tblPr")), ct_w_tbl.find(w("tblPr"))
-    for kind in _diff(_table_props(bpr), _table_props(cpr)):
+    common = set(_diff(_table_props(bpr), _table_props(cpr)))
+    for kind in sorted(common - {"tblBorders", "shd"}):
         unmapped.append("tblPr:" + kind)
     table_borders = cpr.find(w("tblBorders")) if cpr is not None else None
+    table_shade = cpr.find(w("shd")) if cpr is not None else None
+    if common.intersection(("tblBorders", "shd")):
+        if not _simple_style(cpr, "tblBorders"):
+            return [], ["tblPr:unsupported style"]
+        op = _cell_op(template_tbl, None, None, "borderFill",
+                      {"borders": _to_std(table_borders), "shading": _to_std(table_shade)}, pool)
+        op["target"] = "table"
+        ops.append(op)
     ccount = len(_word_grid(ct_w_tbl))
     crow_nodes = ct_w_tbl.findall(w("tr"))
+    before = _owners(bt_w_tbl)
     for ri, k, bc, cc in pairs:
         a, b = _cell_props(bc.find(w("tcPr"))), _cell_props(cc.find(w("tcPr")))
-        for kind in _diff(a, b):
+        owner = owners[cc]
+        changes = set(_diff(a, b))
+        prior = before.get(bc) if before else None
+        if prior and len(prior["nodes"]) == len(owner["nodes"]):
+            for old, new in zip(prior["nodes"][1:], owner["nodes"][1:]):
+                diff = _diff(_cell_props(old.find(w("tcPr"))), _cell_props(new.find(w("tcPr"))))
+                if any(key not in ("tcBorders", "shd") for key in diff):
+                    unmapped.append("tcPr:vertical continuation")
+                changes.update(diff)
+        if "tblBorders" in common:
+            changes.add("tcBorders")
+        if changes.intersection(("shd", "tcBorders")):
+            if not _simple_style(cc.find(w("tcPr")), "tcBorders") or not _compatible_fragments(owner):
+                unmapped.append("tcPr:inconsistent or unsupported merged style")
+            else:
+                ops.append(_cell_op(template_tbl, ri, k, "borderFill",
+                                    _effective(owner, table_borders, len(crow_nodes), ccount), pool=pool))
+        for kind in sorted(changes - {"shd", "tcBorders"}):
             if kind == "vAlign":
                 value = b.get(kind, "TOP")
                 if value not in ("TOP", "CENTER", "BOTTOM"):
@@ -963,11 +1509,6 @@ def table_property_ops(bt_w_tbl, ct_w_tbl, template_tbl, pool=None, *, plan=None
                 ops.append(_cell_op(template_tbl, ri, k, "textDirection", value))
             elif kind == "tcMar":
                 ops.append(_cell_op(template_tbl, ri, k, "cellMargin", {s: v * 5 for s, v in b.get(kind, {}).items()}))
-            elif kind in ("shd", "tcBorders"):
-                if any(op["kind"] == "borderFill" and op["row"] == ri and op["cell"] == k for op in ops):
-                    continue
-                ops.append(_cell_op(template_tbl, ri, k, "borderFill",
-                                    _effective(cc, table_borders, ri, crow_nodes, ccount), pool=pool))
             else:
                 unmapped.append("tcPr:" + kind)
     brows, crows = bt_w_tbl.findall(w("tr")), crow_nodes
@@ -1017,25 +1558,50 @@ def _cell_op(table, row, cell, kind, value, pool=None):
     return op
 
 
-def _effective(tc, table_borders, ri, rows, count):
-    """(borders, shading) of a current cell, as Mode A resolves them (StdET elements)."""
+def _effective(owner, table_borders, rows, count):
+    """Apply outer/inner defaults to the entire rectangle, including its last bottom edge."""
     if __package__:
         from .hwpx_write_tables import _effective_borders
     else:
         from hwpx_write_tables import _effective_borders
-    cp = _to_std(tc.find(w("tcPr")))
-    col = 0
-    row = rows[ri]
-    for x in row.findall(w("tc")):
-        if x is tc:
-            break
-        xp = x.find(w("tcPr"))
-        col += max(1, _int(_wval(xp.find(w("gridSpan")) if xp is not None else None), 1))
-    pr = cp if cp is not None else StdET.Element(w("tcPr"))
-    span = max(1, _int(_wval(pr.find(w("gridSpan"))), 1))
-    owner = {"row": ri, "col": col, "rowspan": 1, "colspan": span, "fragments": [{"tcPr": pr}]}
-    borders = _effective_borders(_to_std(table_borders), pr.find(w("tcBorders")), owner, len(rows), count)
+    fragments = [{"tcPr": _to_std(tc.find(w("tcPr")))} for tc in owner["nodes"]]
+    pr = fragments[0]["tcPr"]
+    if pr is None:
+        pr = StdET.Element(w("tcPr"))
+    geometry = dict(owner, rowspan=len(fragments), fragments=fragments)
+    borders = _effective_borders(_to_std(table_borders), pr.find(w("tcBorders")), geometry, rows, count)
     return {"borders": borders, "shading": pr.find(w("shd"))}
+
+
+def inserted_row_styles(baseline_row, current_table, row):
+    """Overrides keyed by physical cell in a newly cloned row, or None on conflict."""
+    rows = current_table.findall(w("tr"))
+    prior = baseline_row.findall(w("tc"))
+    cells = rows[row].findall(w("tc"))
+    if len(prior) != len(cells):
+        return None
+    props = current_table.find(w("tblPr"))
+    borders = props.find(w("tblBorders")) if props is not None else None
+    styles, col, k = {}, 0, 0
+    for before, cell in zip(prior, cells):
+        pr = cell.find(w("tcPr"))
+        old = _cell_props(before.find(w("tcPr")))
+        new = _cell_props(pr)
+        span = max(1, _int(_wval(pr.find(w("gridSpan")) if pr is not None else None), 1))
+        merge = pr.find(w("vMerge")) if pr is not None else None
+        changed = set(_diff(old, new)).intersection(("tcBorders", "shd"))
+        if merge is not None:
+            if changed:
+                return None
+        else:
+            if changed:
+                if not _simple_style(pr, "tcBorders"):
+                    return None
+                owner = {"row": row, "col": col, "colspan": span, "nodes": [cell]}
+                styles[k] = _effective(owner, borders, len(rows), len(_word_grid(current_table)))
+            k += 1
+        col += span
+    return styles
 
 
 def _cell_at(table, row, cell):
@@ -1051,7 +1617,7 @@ def apply_table_property_ops(ops, pool=None):
         if op.get("op") != "table_prop":
             continue
         table, kind, value = op["table"], op["kind"], op["value"]
-        if op["target"] == "table":
+        if op["target"] == "table" and kind != "borderFill":
             table.set(kind, value)
             done += 1
             continue
@@ -1060,7 +1626,7 @@ def apply_table_property_ops(ops, pool=None):
                 tc.set("header", "1" if value else "0")
             done += 1
             continue
-        tc = _cell_at(table, op["row"], op["cell"])
+        tc = table if op["target"] == "table" else _cell_at(table, op["row"], op["cell"])
         sub = tc.find(h("subList"))
         if kind == "vAlign":
             sub.set("vertAlign", value)
@@ -1105,6 +1671,40 @@ def _occupancy(tbl):
     return out
 
 
+def _visible_edges(group):
+    """Compare colours and widths in the discrete units available in HWPX."""
+    widths = (0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0)
+    result = {}
+    for side, edge in _borders(group).items():
+        if edge != ("none",):
+            kind, size, color, space = edge
+            width = min(widths, key=lambda v: abs(v - size * 25.4 / 576))
+            result[side] = (kind, width, "000000" if color == "AUTO" else color, space)
+    return result
+
+
+def _visible_styles(table, rows, cols):
+    """Use the same outer perimeter for a merged cell in both documents."""
+    owners = _owners(table)
+    if owners is None:
+        return None, {}
+    pr = table.find(w("tblPr"))
+    borders = pr.find(w("tblBorders")) if pr is not None else None
+    outer = {k: v for k, v in _visible_edges(borders).items() if k in ("top", "bottom", "left", "right")}
+    result = {(-1, -1): outer}
+    fills = {}
+    for tc, owner in owners.items():
+        style = _effective(owner, borders, rows, cols)
+        result[owner["row"], owner["col"]] = _visible_edges(style["borders"])
+        # An omitted continuation fill inherits the origin. A conflicting
+        # explicit fill is still compared and cannot be hidden by the origin.
+        color = (_shade(style["shading"]) or (None, None))[1]
+        for node in owner["nodes"]:
+            own = node.find(w("tcPr") + "/" + w("shd"))
+            fills[node] = color if own is None else (_shade(own) or (None, None))[1]
+    return result, fills
+
+
 def table_gate(output_w_tbl, current_w_tbl, *, available=None):
     """Issues where the re-converted output table differs from the edited Word table.
 
@@ -1114,7 +1714,8 @@ def table_gate(output_w_tbl, current_w_tbl, *, available=None):
     that text width), the cell settings vAlign, textDirection, tcMar and
     shading fill, header rows, and row splitting (none in Word: none in the
     output; all rows in Word: at least one row in the output, since the
-    reader leaves tall and nested rows splittable). Borders are not compared.
+    reader leaves tall and nested rows splittable). Compares table and
+    cell borders at their effective outer edges, including vertical merges.
     Empty list: conserved.
     """
     issues = []
@@ -1130,6 +1731,19 @@ def table_gate(output_w_tbl, current_w_tbl, *, available=None):
         row = next((r for r, (a, b) in enumerate(zip(oo, co)) if a != b), min(len(oo), len(co)))
         issue("occupancy", row=row)
         return issues
+    edges_out, fills_out = _visible_styles(output_w_tbl, len(oo), len(og))
+    edges_in, fills_in = _visible_styles(current_w_tbl, len(co), len(cg))
+    if edges_out is None or edges_in is None:
+        issue("invalid_vertical_merge")
+        return issues
+    for pos, expected in edges_in.items():
+        actual = edges_out.get(pos)
+        if actual != expected:
+            issue("borders", row=pos[0], col=pos[1], expected=expected, found=actual)
+    out_fill = _table_props(output_w_tbl.find(w("tblPr"))).get("shd")
+    in_fill = _table_props(current_w_tbl.find(w("tblPr"))).get("shd")
+    if (out_fill or (None, None))[1] != (in_fill or (None, None))[1]:
+        issue("table_shading", expected=in_fill, found=out_fill)
     so, sc = sum(og), sum(cg)
     scale = so / sc if sc and sc - so > GRID_TOLERANCE else 1.0
     if scale != 1.0 and available is not None and abs(so - available) > GRID_TOLERANCE:
@@ -1144,15 +1758,16 @@ def table_gate(output_w_tbl, current_w_tbl, *, available=None):
         if oh != ch:
             issue("header_row", row=ri, expected=ch, found=oh)
         for k, (oc, cc) in enumerate(zip(orow.findall(w("tc")), crow.findall(w("tc")))):
+            col = co[ri][k][0]  # Logical grid column, including any preceding gridSpan.
             a, b = _cell_props(oc.find(w("tcPr"))), _cell_props(cc.find(w("tcPr")))
             for kind in ("vAlign", "textDirection"):
                 if a.get(kind) != b.get(kind):
-                    issue(kind, row=ri, col=k, expected=b.get(kind), found=a.get(kind))
+                    issue(kind, row=ri, col=col, expected=b.get(kind), found=a.get(kind))
             if "tcMar" in b and any(abs(a.get("tcMar", {}).get(s, 0) - v) > 1 for s, v in b["tcMar"].items()):
-                issue("tcMar", row=ri, col=k, expected=b["tcMar"], found=a.get("tcMar"))
-            fa, fb = (a.get("shd") or (None, None))[1], (b.get("shd") or (None, None))[1]
+                issue("tcMar", row=ri, col=col, expected=b["tcMar"], found=a.get("tcMar"))
+            fa, fb = fills_out[oc], fills_in[cc]
             if fa != fb:
-                issue("shading", row=ri, col=k, expected=fb, found=fa)
+                issue("shading", row=ri, col=col, expected=fb, found=fa)
     cur = [_on(r.find(w("trPr")).find(w("cantSplit"))) if r.find(w("trPr")) is not None else False
            for r in current_w_tbl.findall(w("tr"))]
     out = [_on(r.find(w("trPr")).find(w("cantSplit"))) if r.find(w("trPr")) is not None else False

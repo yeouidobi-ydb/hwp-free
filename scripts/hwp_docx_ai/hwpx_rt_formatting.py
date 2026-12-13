@@ -997,6 +997,13 @@ _PARA_FLAGS = {"keepNext": "keep_next", "keepLines": "keep_lines", "pageBreakBef
                "widowControl": "widow_control"}
 _PBDR_SIDES = ("top", "left", "bottom", "right", "between", "bar")
 
+
+def word_font_identity(face):
+    # Word for Mac rewrites the Korean family name to the English name.
+    # Both are name ID 1 records in the same regular Malgun Gothic font.
+    return "Malgun Gothic" if face == "맑은 고딕" else face
+
+
 # Word property tag -> reported kind, for hwpx_align.FORMAT_KINDS (F-I replaces that table
 # with this one). The first block is FORMAT_KINDS verbatim; 'spacing' is one tag for the
 # paragraph (before/after/line) and the run (w:val, kind char_spacing): _property_values
@@ -1240,7 +1247,7 @@ def _para_compare_values(para):
     return values
 
 
-def detect_formatting_deltas(baseline_p, current_p, *, baseline_styles=None, current_styles=None):
+def detect_formatting_deltas(baseline_p, current_p, *, baseline_styles=None, current_styles=None, _sheets=None):
     """Formatting differences between a baseline and an edited DOCX ``w:p``.
 
     Optional ``baseline_styles``/``current_styles`` are the ``word/styles.xml`` roots;
@@ -1261,8 +1268,9 @@ def detect_formatting_deltas(baseline_p, current_p, *, baseline_styles=None, cur
     practice: the forward converter keeps run values in HRun character styles.
     """
     resolved = baseline_styles is not None and current_styles is not None
-    bsheet = _Sheet(baseline_styles if resolved else None)
-    csheet = _Sheet(current_styles if resolved else None)
+    # One immutable pair per document comparison, shared across paragraphs.
+    bsheet, csheet = _sheets or (_Sheet(baseline_styles if resolved else None),
+                                 _Sheet(current_styles if resolved else None))
     bpara, bchars = _effective(baseline_p, bsheet)
     cpara, cchars = _effective(current_p, csheet)
     paragraph = {}
@@ -1310,6 +1318,9 @@ def detect_formatting_deltas(baseline_p, current_p, *, baseline_styles=None, cur
                     slots = set(before or {}) | set(after or {})
                     before = {s: (before or {}).get(s) for s in sorted(slots)}
                     after = {s: (after or {}).get(s) for s in sorted(slots)}
+                    for slot in after:
+                        if word_font_identity(before[slot]) == word_font_identity(after[slot]):
+                            after[slot] = before[slot]
                 if before != after:
                     changes[kind] = {"before": before, "after": after}
                     if kind in ("char_spacing", "char_offset"):

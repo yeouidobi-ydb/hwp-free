@@ -149,6 +149,85 @@ class StubPool:
 
 # --------------------------------------------------------------------------- regrid
 
+class VerticalRegrid(unittest.TestCase):
+    """A1:B2 is one HWPX cell, represented by two rows of Word markup."""
+
+    def setUp(self):
+        self.sec, self.tbl = template(widths=(5000, 7000, 9000),
+                                      rows=(('AB', 'C1'), ('C2',), ('A3', 'B3', 'C3')),
+                                      spans={(0, 0): 2}, row_span={(0, 0): 2})
+        # The small template builder starts each physical row at column zero.
+        c2 = self.tbl.findall(h('tr'))[1].find(h('tc'))
+        c2.find(h('cellAddr')).set('colAddr', '2')
+        c2.find(h('cellSz')).set('width', '9000')
+        c2.find(h('cellSz')).set('height', '1400')
+        self.owner = self.tbl.find(h('tr')).find(h('tc'))
+        self.owner.find(h('cellSz')).set('height', '2400')
+        self.tbl.find(h('sz')).set('height', '3400')
+        self.rows = [[cell('AB', span=2, pr='<w:vMerge w:val="restart"/>'), cell('C1')],
+                     [cell('', span=2, pr='<w:vMerge/>'), cell('C2')],
+                     [cell('A3'), cell('B3'), cell('C3')]]
+        self.grid = [1000, 1400, 1800]
+        self.baseline = word(self.grid, self.rows)
+
+    def insert(self, at, anchors=False):
+        rows = [list(r) for r in self.rows]
+        for i, row in enumerate(rows):
+            row.insert(at - int(i < 2 and at >= 2), cell('N%d' % i, anchors=anchors))
+        return word(self.grid[:at] + [800] + self.grid[at:], rows)
+
+    def test_insert_then_delete(self):
+        initial = layout(self.tbl)
+        for at in (0, 2, 3):
+            with self.subTest(at=at):
+                plan = T.plan_regrid(self.tbl, self.baseline, self.insert(at))
+                self.assertEqual(plan.kind, 'add_col')
+                self.assertEqual(T.apply_regrid(self.tbl, plan)['cells_added'], 3)
+                self.assertEqual(self.owner.find(h('cellAddr')).get('colAddr'), '1' if at == 0 else '0')
+                self.assertEqual(self.owner.find(h('cellSpan')).get('rowSpan'), '2')
+                self.assertEqual(self.owner.find(h('cellSz')).get('height'), '2400')
+                for i, row in enumerate(self.tbl.findall(h('tr'))):
+                    added, = [c for c in row.findall(h('tc')) if c.find(h('cellAddr')).get('colAddr') == str(at)]
+                    self.assertEqual(added.find(h('cellSpan')).get('rowSpan'), '1')
+                    self.assertEqual(added.find(h('cellSz')).get('height'), ['1000', '1400', '1000'][i])
+                    self.assertEqual(added.find('.//' + h('t')).text, 'N%d' % i)
+                self.assertEqual(T.verify_table_widths({'Contents/section0.xml': self.sec}), [])
+                undo = T.plan_regrid(self.tbl, self.insert(at, anchors=True), self.baseline)
+                self.assertEqual(undo.kind, 'del_col')
+                self.assertEqual(T.apply_regrid(self.tbl, undo)['cells_removed'], 3)
+                self.assertEqual(layout(self.tbl), initial)
+
+    def test_width_inside_merge(self):
+        changed = word([1200, 1200, 1800], self.rows)
+        plan = T.plan_regrid(self.tbl, self.baseline, changed)
+        self.assertEqual(plan.kind, 'width_only')
+        T.apply_regrid(self.tbl, plan)
+        first, second, last = layout(self.tbl)
+        self.assertEqual(first[0], (0, 2, 12000, 'AB'))
+        self.assertEqual(second, [(2, 1, 9000, 'C2')])
+        self.assertEqual([x[2] for x in last], [6000, 6000, 9000])
+
+    def test_refuse_broken_or_edited_continuation_and_staggered_insertion(self):
+        initial = ET.tostring(self.tbl)
+        for case in ('restart', 'contents', 'span', 'stagger'):
+            with self.subTest(case=case):
+                current = self.insert(2)
+                row = current.findall(w('tr'))[1]
+                cont, added, last = row.findall(w('tc'))
+                if case == 'restart':
+                    cont.find('.//' + w('vMerge')).set(w('val'), 'restart')
+                elif case == 'contents':
+                    ET.SubElement(ET.SubElement(cont.find(w('p')), w('r')), w('t')).text = 'hidden'
+                elif case == 'span':
+                    cont.find('.//' + w('gridSpan')).set(w('val'), '1')
+                    ET.SubElement(added.find(w('tcPr')), w('gridSpan'), {w('val'): '2'})
+                else:
+                    last.addnext(added)
+                plan = T.plan_regrid(self.tbl, self.baseline, current)
+                self.assertIsInstance(plan, T.Refusal)
+                self.assertEqual(ET.tostring(self.tbl), initial)
+
+
 class Regrid(unittest.TestCase):
     def plan(self, current, *, tmpl=None, **kw):
         sec, tbl = tmpl or template()
@@ -200,6 +279,48 @@ class Regrid(unittest.TestCase):
         self.assertEqual(layout(tbl), [[(0, 1, 10000, 'A0')], [(0, 1, 10000, 'B0')]])
         self.assertEqual((tbl.get('colCnt'), tbl.find(h('sz')).get('width')), ('1', '10000'))
 
+    def test_deleted_column_crossed_empty_bookmarks(self):
+        baseline = word([2000, 3000], [BASE[0], [cell(('', 'DbL')), cell(('', 'DbR'))]])
+        records = [{'name': n, 'kind': 'empty'} for n in ('DbL', 'DbR')]
+        for mode in ('word', 'blank-run', 'reversed', 'text', 'bad-id', 'width', 'only-left',
+                     'nonempty-source', 'missing-record', 'duplicate'):
+            with self.subTest(mode=mode):
+                current = word([3000], [[cell('A1')], [cell(('', 'DbR'))]])
+                p = current.findall(w('tr'))[-1].find('.//' + w('p'))
+                start = ET.Element(w('bookmarkStart'), {w('name'): 'DbL', w('id'): '45'})
+                end = ET.Element(w('bookmarkEnd'), {w('id'): '45'})
+                p.insert(0, start)
+                p.insert(2, end)
+                if mode == 'reversed':
+                    p.remove(start)
+                    p.insert(1, start)
+                elif mode in ('text', 'blank-run'):
+                    run = ET.Element(w('r'))
+                    ET.SubElement(run, w('t')).text = 'modified' if mode == 'text' else None
+                    p.insert(2, run)
+                elif mode == 'bad-id':
+                    end.set(w('id'), '12')
+                elif mode == 'width':
+                    current.find('.//' + w('gridCol')).set(w('w'), '2999')
+                elif mode == 'only-left':
+                    p.remove(p[-1])
+                    p.remove(p[1])
+                elif mode == 'duplicate':
+                    p.insert(0, ET.fromstring(ET.tostring(start)))
+                b = ET.fromstring(ET.tostring(baseline))
+                if mode == 'nonempty-source':
+                    ET.SubElement(ET.SubElement(b.findall(w('tr'))[-1].find('.//' + w('p')),
+                                               w('r')), w('t')).text = 'value'
+                T.recover_deleted_column_marks(b, current, records[:1] if mode == 'missing-record' else records)
+                _, tbl = template(rows=(('A0', 'A1'), ('', '')))
+                plan = T.plan_regrid(tbl, b, current)
+                if mode in ('word', 'blank-run'):
+                    self.assertEqual(plan.kind, 'del_col')
+                    self.assertIs(plan.rows[1][0]['sources'][0], tbl.findall(h('tr'))[-1].findall(h('tc'))[-1])
+                    self.assertEqual(plan.widths, [15000])
+                else:
+                    self.assertIsInstance(plan, T.Refusal)
+
     def test_merge_moves_the_paragraphs_in_order(self):
         current = word([2000, 3000], [[cell('A0', 'A1', span=2)], [cell('B0'), cell('B1')]])
         tbl, plan = self.plan(current)
@@ -237,6 +358,18 @@ class Regrid(unittest.TestCase):
         T.apply_regrid(tbl, plan)
         self.assertEqual([c[2] for c in layout(tbl)[0]], [10003, 17500])
         self.assertEqual(tbl.find(h('sz')).get('width'), '27503')
+
+    def test_redistributing_a_fixed_width_preserves_scale_and_template_rounding(self):
+        rows = [[cell('A'), cell('B'), cell('C')]]
+        for factor in (1, 2):
+            with self.subTest(factor=factor):
+                original = [7500 * factor - 2, 10000 * factor + 4, 12500 * factor - 2]
+                tmpl = template(widths=original, rows=[('A', 'B', 'C')])
+                tbl, plan = self.plan(word([1510, 2390, 2100], rows), tmpl=tmpl,
+                                      baseline=word([1500, 2000, 2500], rows))
+                self.assertEqual(plan.widths, [x + factor * d for x, d in zip(original, (50, 1950, -2000))])
+                T.apply_regrid(tbl, plan)
+                self.assertEqual(int(tbl.find(h('sz')).get('width')), sum(original))
 
     def test_scaled_table_changes_in_proportion(self):
         """The reader narrowed the table to the text area; a changed column keeps that ratio."""
@@ -568,6 +701,29 @@ class Properties(unittest.TestCase):
 
 
 class Classification(unittest.TestCase):
+    def test_preferred_width_warning_requires_material_dxa_drift_and_an_unchanged_grid(self):
+        for previous, current, expected in ((2000, 2030, 0), (2000, 2031, 1), (2000, 1969, 1),
+                                            (2100, 2030, 0), (2100, 2120, 0), (0, 2200, 0),
+                                            (2000, 0, 0), (2000, -1, 0)):
+            with self.subTest(previous=previous, current=current):
+                a, b = base(), base()
+                next(a.iter(w('tcW'))).set(w('w'), str(previous))
+                next(b.iter(w('tcW'))).set(w('w'), str(current))
+                self.assertEqual(T.preferred_width_changes(a, b), expected)
+        for kind in ('pct', 'auto', 'nil', None):
+            for index in (0, 1):
+                a, b = base(), base()
+                next(b.iter(w('tcW'))).set(w('w'), '2300')
+                prop = next((a, b)[index].iter(w('tcW')))
+                if kind:
+                    prop.set(w('type'), kind)
+                else:
+                    prop.attrib.pop(w('type'))
+                self.assertEqual(T.preferred_width_changes(a, b), 0)
+        b = word([2001, 3000], BASE)
+        next(b.iter(w('tcW'))).set(w('w'), '2400')
+        self.assertEqual(T.preferred_width_changes(base(), b), 0)
+
     def test_rtf_border_quantization_is_noise(self):
         def border(sz):
             return {(0, 0): '<w:tcBorders><w:top w:val="single" w:sz="%d"/></w:tcBorders>' % sz}

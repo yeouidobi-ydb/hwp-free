@@ -55,7 +55,9 @@ PAGE = ('page',)
 _ON = ('1', 'true', 'on')
 _IGNORED_RUN = {'rPr', 'lastRenderedPageBreak', 'proofErr', 'noProof'}
 _IGNORED_PARA = {'pPr', 'bookmarkStart', 'bookmarkEnd', 'proofErr', 'permStart', 'permEnd'}
-_COMPUTED = ('PAGE',)
+_COMPUTED = {'PAGE': PAGE, 'NUMPAGES': ('numpages',)}
+_AUTO_NUM = {'PAGE': PAGE, 'TOTAL_PAGE': _COMPUTED['NUMPAGES']}
+_NUM_TYPE = {token: kind for kind, token in _AUTO_NUM.items()}
 
 
 def w(name):
@@ -120,7 +122,7 @@ def word_paragraph_tokens(p):
     """Content tokens of a Word story paragraph.
 
     Characters are strings; `'\\t'` and `'\\n'` stand for tabs and line breaks;
-    `('page',)` is a PAGE field (simple or complex, its result ignored). Any
+    `('page',)` and `('numpages',)` represent page fields (their results ignored). Any
     other content becomes `('other', tag)`, so such a paragraph can be
     compared but never rewritten.
     """
@@ -168,7 +170,7 @@ def word_paragraph_tokens(p):
     def _field(text):
         words = text.split()
         if words and words[0].upper() in _COMPUTED and len(words) <= 3:
-            tokens.append(PAGE)
+            tokens.append(_COMPUTED[words[0].upper()])
         else:
             tokens.append(('other', 'field:' + (words[0].upper() if words else '')))
 
@@ -180,11 +182,7 @@ def word_paragraph_tokens(p):
             if c.tag == w('r'):
                 run(c)
             elif c.tag == w('fldSimple'):
-                words = (c.get(w('instr')) or '').split()
-                if words and words[0].upper() in _COMPUTED and len(words) <= 3:
-                    tokens.append(PAGE)
-                else:
-                    tokens.append(('other', 'field:' + (words[0].upper() if words else '')))
+                _field(c.get(w('instr')) or '')
             elif c.tag in (w('smartTag'), w('customXml')):
                 walk(c)
             elif name in _IGNORED_PARA:
@@ -284,8 +282,8 @@ def template_paragraph_tokens(p):
                     tokens.extend(sub.tail or '')
             elif c.tag == h('ctrl'):
                 for x in c:
-                    if x.tag == h('autoNum') and x.get('numType') == 'PAGE':
-                        tokens.append(PAGE)
+                    if x.tag == h('autoNum') and x.get('numType') in _AUTO_NUM:
+                        tokens.append(_AUTO_NUM[x.get('numType')])
                     else:
                         tokens.append(('other', _local(x.tag)))
             else:
@@ -390,7 +388,7 @@ def modelled(pair):
     """
     for story in (pair.baseline, pair.current, pair.template):
         for tokens in story or []:
-            if any(isinstance(t, tuple) and t != PAGE for t in tokens):
+            if any(isinstance(t, tuple) and t not in _NUM_TYPE for t in tokens):
                 return False
     return True
 
@@ -439,7 +437,7 @@ def plan_story_edits(pair):
     for index, (old, new) in enumerate(zip(pair.baseline, pair.current)):
         if old == new:
             continue
-        if any(isinstance(t, tuple) and t != PAGE for t in old + new):
+        if any(isinstance(t, tuple) and t not in _NUM_TYPE for t in old + new):
             return StoryRefusal('STORY_CHANGE_UNSUPPORTED', 'The paragraph holds content other than text, tabs, '
                                 'line breaks and page numbers', paragraph=index, **where)
         if not rewritable(paragraphs[index]):
@@ -466,7 +464,7 @@ def rewritable(p):
                 if any(sub.tag not in (h('tab'), h('lineBreak')) for sub in c):
                     return False
             elif c.tag == h('ctrl'):
-                if any(not (x.tag == h('autoNum') and x.get('numType') == 'PAGE') for x in c):
+                if any(not (x.tag == h('autoNum') and x.get('numType') in _AUTO_NUM) for x in c):
                     return False
             else:
                 return False
@@ -477,24 +475,25 @@ def _write_tokens(p, tokens):
     runs = p.findall(h('run'))
     style = next((r.get('charPrIDRef') for r in runs if r.find(h('t')) is not None), None)
     if style is None:
-        style = runs[0].get('charPrIDRef') if runs else '0'
+        style = runs[0].get('charPrIDRef', '0') if runs else '0'
     keep = {}   # an existing autoNum keeps its format children
     for ctrl in p.iter(h('ctrl')):
         for x in ctrl:
             if x.tag == h('autoNum'):
-                keep.setdefault('autoNum', x)
+                keep.setdefault(x.get('numType'), x)
     for child in list(p):
         p.remove(child)   # runs and the layout cache
     run = ET.SubElement(p, h('run'), {'charPrIDRef': style})
     text = None
     for token in tokens:
-        if token == PAGE:
+        if token in _NUM_TYPE:
+            kind = _NUM_TYPE[token]
             text = None
             ctrl = ET.SubElement(run, h('ctrl'))
-            if 'autoNum' in keep:
-                ctrl.append(copy.deepcopy(keep['autoNum']))
+            if kind in keep:
+                ctrl.append(copy.deepcopy(keep[kind]))
             else:
-                ET.SubElement(ctrl, h('autoNum'), {'numType': 'PAGE'})
+                ET.SubElement(ctrl, h('autoNum'), {'numType': kind})
             continue
         if text is None:
             text = ET.SubElement(run, h('t'))

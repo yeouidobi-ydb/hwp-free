@@ -226,7 +226,7 @@ def explain_note_parts(issues, ops, *, gained_relationships=None):
 
 # --------------------------------------------------------------------------- memos
 
-def _author(value):
+def memo_author(value):
     """Author text safe inside the slash-separated MEMO command."""
     return re.sub(r"[/;\\\x00-\x1f]", "", str(value or ""))[:64]
 
@@ -242,7 +242,7 @@ def _memo_numbers(author, created, blocks, number):
 
 def memo_ctrls(writer, field_id, number, author, blocks, created=None):
     """(begin `hp:ctrl`, end `hp:ctrl`) of one memo, ElementTree, body written by `writer`."""
-    author = _author(author)
+    author = memo_author(author)
     created = created or ""
     first, second = _memo_numbers(author, created, blocks, number)
     begin_ctrl = StdET.Element(qn("hp", "ctrl"))

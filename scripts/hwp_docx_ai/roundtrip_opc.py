@@ -21,6 +21,10 @@ R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 P = 'http://schemas.openxmlformats.org/package/2006/relationships'
 C = 'http://schemas.openxmlformats.org/package/2006/content-types'
 XML = 'http://www.w3.org/XML/1998/namespace'
+HYPERLINK = '{%s}hyperlink' % W
+LINK_ANCHOR = '{%s}anchor' % W
+REL_ID = '{%s}id' % R
+EXTERNAL_HYPERLINK = R + '/hyperlink'
 EXT = ('http://schemas.microsoft.com/office/word/2010/wordml',
        'http://schemas.microsoft.com/office/word/2012/wordml',
        'http://schemas.microsoft.com/office/word/2018/wordml',
@@ -168,11 +172,15 @@ def separators_only(data):
     return True
 
 
-def normalize(root, *, formatting=False, relmap=None):
+def normalize(root, *, formatting=False, relmap=None, hyperlink_fragments=None):
     """Normalize known Word serialization noise on a copy, never user content."""
     root = copy.deepcopy(root)
     for x in list(root.iter()):
         if not isinstance(x.tag, str): continue
+        if hyperlink_fragments and x.tag == HYPERLINK:
+            fragment = hyperlink_fragments.get(x.get(REL_ID))
+            if fragment is not None and x.get(LINK_ANCHOR) == fragment:
+                del x.attrib[LINK_ANCHOR]
         if x.tag in ('{%s}proofErr' % W, '{%s}lastRenderedPageBreak' % W) or (formatting and x.tag == '{%s}latentStyles' % W):
             parent = x.getparent()
             if parent is not None:
@@ -197,7 +205,14 @@ def normalize(root, *, formatting=False, relmap=None):
     return root
 
 
-def document_view(root):
+def row_height_warnings(count):
+    if not count:
+        return []
+    return [{"code": "ROW_HEIGHT_RULE_NOT_PRESERVED", "count": count,
+             "message": "Inserted row heights were copied. Word's exact height rule becomes a minimum height on re-conversion."}]
+
+
+def document_view(root, *, row_heights=None):
     """Ignore visual formatting, while retaining structural and content nodes.
 
     Word rewrites style inheritance and run formatting even on an untouched save.
@@ -243,6 +258,16 @@ def document_view(root):
             for c in list(x):
                 if c.tag in (t('jc'),t('tblLook'),t('tblCellMar')): x.remove(c)
         elif x.tag == t('trPr'):
+            # Keep the comparison unchanged. Only newly inserted rows use the
+            # explicit height, keyed by the actual row before any alignment.
+            if row_heights is not None and x.getparent().tag == t('tr'):
+                heights = x.findall(t('trHeight'))
+                if len(heights) == 1:
+                    rule = heights[0].get(t('hRule'), 'atLeast')
+                    value = heights[0].get(t('val'), '').strip()
+                    if (rule in ('exact', 'atLeast') and len(value) <= 9 and value.isascii()
+                            and value.isdigit() and 0 < int(value) <= 31680):
+                        row_heights[x.getparent()] = (5 * int(value), rule == 'exact')
             for c in list(x):
                 if c.tag in (t('jc'),t('trHeight')): x.remove(c)
             x[:] = sorted(x, key=lambda c:c.tag)
@@ -511,8 +536,211 @@ def normalize_fields(root):
     return root
 
 
-def compare(expected, actual, manifest_name, recovered_hyperlinks=()):
+# Check raw stories before document_view removes paragraph marks and formatting.
+# The trackRevisions setting alone does not mean any edit remains unresolved.
+_REVISION_TAGS = frozenset('{%s}%s' % (W, local) for local in (
+    'ins', 'del', 'delText', 'delInstrText', 'moveFrom', 'moveTo',
+    'moveFromRangeStart', 'moveFromRangeEnd', 'moveToRangeStart', 'moveToRangeEnd',
+    'customXmlInsRangeStart', 'customXmlInsRangeEnd', 'customXmlDelRangeStart', 'customXmlDelRangeEnd',
+    'customXmlMoveFromRangeStart', 'customXmlMoveFromRangeEnd', 'customXmlMoveToRangeStart', 'customXmlMoveToRangeEnd',
+    'rPrChange', 'pPrChange', 'sectPrChange', 'numberingChange',
+    'tblPrChange', 'tblPrExChange', 'tblGridChange', 'trPrChange', 'tcPrChange',
+    'cellIns', 'cellDel', 'cellMerge',
+)) | frozenset('{http://schemas.microsoft.com/office/word/2010/wordml}' + local for local in (
+    'conflictIns', 'conflictDel', 'customXmlConflictInsertionRangeStart', 'customXmlConflictInsertionRangeEnd',
+    'customXmlConflictDeletionRangeStart', 'customXmlConflictDeletionRangeEnd',
+))
+
+
+def has_tracked_changes(root):
+    return any(node.tag in _REVISION_TAGS for node in root.iter())
+
+
+def _canonical_notes(expected, actual, er, ar, issues):
+    """Prove a bijection using reference order, then compare the complete XML."""
+    main = 'word/document.xml'
+    kinds = {'word/' + k + 's.xml': k for k in ('footnote', 'endnote', 'comment')}
+    if not issues or any(i['reason'] != 'UNREPRESENTED_PART_CHANGE' or i.get('part') not in kinds
+                         for i in issues):
+        return {}
+    parts = {i['part'] for i in issues}
+    if not parts <= expected.keys() or not parts <= actual.keys():
+        return {}
+    # Extended comments and references from other stories can own additional
+    # identities. Do not infer a mapping outside the generated main story.
+    if any(n.startswith(('word/comments', 'word/people')) and n != 'word/comments.xml' for n in actual):
+        return {}
+    for rels in (er, ar):
+        links = [(src, typ, target, mode) for src, values in rels.items()
+                 for typ, target, mode in values.values()]
+        for part in parts:
+            rel = R + '/' + kinds[part] + 's'
+            if [v for v in links if v[1] == rel or v[2] == part] != [(main, rel, part, 'Internal')]:
+                return {}
+    w = '{%s}' % W
+    ident = w + 'id'
+    markers = [w + kinds[n] + 'Reference' for n in parts]
+    if 'word/comments.xml' in parts:
+        markers += [w + 'commentRangeStart', w + 'commentRangeEnd']
+    for name in actual:
+        if name in kinds or (name.startswith(('word/header', 'word/footer')) and name.endswith('.xml')):
+            if next(parse(actual[name]).iter(*markers), None) is not None:
+                return {}
+    old, new = parse(expected[main]), parse(actual[main])
+    for part in parts:
+        kind = kinds[part]
+        ref = w + kind + 'Reference'
+        before = [n.get(ident) for n in old.iter(ref)]
+        after = [n.get(ident) for n in new.iter(ref)]
+        if (not before or len(before) != len(after) or len(set(before)) != len(before)
+                or len(set(after)) != len(after)
+                or any(not re.fullmatch('0|[1-9][0-9]*', i or '') for i in before + after)):
+            return {}
+        inverse = dict(zip(after, before))
+        tags = [ref]
+        if kind == 'comment':
+            tags += [w + 'commentRangeStart', w + 'commentRangeEnd']
+        for tag in tags:
+            nodes = list(new.iter(tag))
+            if len(nodes) != len(inverse) or {n.get(ident) for n in nodes} != inverse.keys():
+                return {}
+            for node in nodes:
+                node.set(ident, inverse[node.get(ident)])
+        original, edited = parse(expected[part]), parse(actual[part])
+        def entries(root):
+            return [n for n in root.findall(w + kind) if n.get(w + 'type', 'normal') == 'normal']
+        previous, current = entries(original), entries(edited)
+        if (len(previous) != len(before) or len(current) != len(after)
+                or {n.get(ident) for n in previous} != set(before)
+                or {n.get(ident) for n in current} != set(after)
+                or len({n.get(ident) for n in edited}) != len(edited)):
+            return {}
+        indexed = {inverse[n.get(ident)]: n for n in current}
+        # Reorder only normal entries. Separators keep their IDs and slots.
+        ordered = iter(indexed[n.get(ident)] for n in previous)
+        slots = set(current)
+        for key, node in indexed.items():
+            node.set(ident, key)
+        edited[:] = [next(ordered) if n in slots else n for n in edited]
+        if semantic(original) != semantic(edited):
+            return {}
+    # Other paragraphs may contain independent text edits. Leave the edited
+    # text intact for the ordinary anchor checks, including protected objects.
+    for a, b in zip(old.iter(w + 'p'), new.iter(w + 'p')):
+        if next(a.iter(*markers), None) is None:
+            for x, y in zip(a.iter(w + 't'), b.iter(w + 't')):
+                x.text = y.text
+    if semantic(old) != semantic(new):
+        return {}
+    return {main: ET.tostring(new, encoding='UTF-8'), **{p: expected[p] for p in parts}}
+
+
+def _same_comments_extension(expected, actual):
+    """Allow only XML declaration changes in the generated UTF-8 extension.
+
+    normalize() strips Word extension attributes, including parent and done.
+    Compare all remaining bytes instead, including comments and instructions.
+    """
+    declaration = br'\A<\?xml[ \t\r\n]+version[ \t\r\n]*=[^<>?]*\?>(?:\r\n?|\n)?'
+    if re.sub(declaration, b'', expected, count=1) != re.sub(declaration, b'', actual, count=1):
+        return False
+    try:
+        for data in (expected, actual):
+            root = parse(data)
+            info = root.getroottree().docinfo
+            if (root.tag != '{http://schemas.microsoft.com/office/word/2012/wordml}commentsEx'
+                    or info.xml_version != '1.0' or info.encoding.upper() != 'UTF-8'):
+                return False
+    except (ET.XMLSyntaxError, ValueError):
+        return False
+    return True
+
+
+def _hyperlink_uses(root, ids):
+    """Find every use of the IDs and locate plain hyperlinks by form bookmark."""
+    w = '{%s}' % W
+    marks = {}
+    for mark in root.iter(w + 'bookmarkStart'):
+        name = mark.get(w + 'name', '')
+        if name.startswith('Db'):
+            marks.setdefault(name, []).append(mark)
+    uses = {ident: [] for ident in ids}
+    for node in root.iter():
+        for attr, ident in node.attrib.items():
+            # A second consumer, including extension markup, defeats the proof.
+            if ident not in uses:
+                continue
+            location = None
+            paragraph = node.getparent()
+            if (node.tag == HYPERLINK and attr == REL_ID and paragraph is not None and paragraph.tag == w + 'p'
+                    and w + 'docLocation' not in node.attrib):
+                bookmarks = [n for n in paragraph.findall(w + 'bookmarkStart')
+                             if marks.get(n.get(w + 'name')) == [n]]
+                if len(bookmarks) == 1:
+                    mark = bookmarks[0]
+                    ends = [n for n in paragraph.findall(w + 'bookmarkEnd')
+                            if n.get(w + 'id') == mark.get(w + 'id')]
+                    if (mark.get(w + 'id') and len(ends) == 1
+                            and paragraph.index(mark) < paragraph.index(node) < paragraph.index(ends[0])):
+                        preceding = []
+                        controls = []
+                        offset = 0
+                        for child in paragraph.iter():
+                            if child is node:
+                                break
+                            if child.tag == w + 't':
+                                text = child.text or ''
+                                preceding.append(text)
+                                offset += len(text)
+                            elif (child.getparent() is not None and child.getparent().tag == w + 'r'
+                                  and child.tag != w + 'rPr' and isinstance(child.tag, str)):
+                                controls.append((offset, semantic(child)))
+                        text = ''.join(t.text or '' for t in node.iter(w + 't'))
+                        if text:
+                            props = tuple(sorted((k, v) for k, v in node.attrib.items()
+                                                 if k not in (REL_ID, LINK_ANCHOR)))
+                            location = (mark.get(w + 'name'), ''.join(preceding), tuple(controls), text, props)
+            uses[ident].append((location, node.get(LINK_ANCHOR)))
+    return uses
+
+
+def _split_hyperlink_fragments(old_xml, new_xml, old, new):
+    """Recognize Word moving a URL fragment from the relationship to w:anchor."""
+    old_links = {ident: target for ident, (typ, target, mode) in old.items()
+                 if typ == EXTERNAL_HYPERLINK and mode == 'External'}
+    new_links = {ident: target for ident, (typ, target, mode) in new.items()
+                 if typ == EXTERNAL_HYPERLINK and mode == 'External'}
+    old_targets = set(old_links.values())
+    absent = old_targets - set(new_links.values())
+    lost = {ident: target for ident, target in old_links.items()
+            if target in absent and target.count('#') == 1 and all(target.split('#'))}
+    bases = {target.split('#', 1)[0] for target in lost.values()}
+    gained = {ident: target for ident, target in new_links.items()
+              if target in bases and target not in old_targets}
+    if not gained:
+        return {}
+    before = _hyperlink_uses(parse(old_xml), lost)
+    after = _hyperlink_uses(parse(new_xml), gained)
+    result = {}
+    for ident, references in after.items():
+        if not references or any(location is None for location, _ in references):
+            continue
+        fragment = references[0][1]
+        if not fragment or any(anchor != fragment for _, anchor in references):
+            continue
+        target = gained[ident] + '#' + fragment
+        matching = [key for key, url in lost.items() if url == target]
+        if len(matching) == 1 and before[matching[0]] == [(location, None) for location, _ in references]:
+            result[ident] = (target, fragment)
+    return result
+
+
+def compare(expected, actual, manifest_name, recovered_hyperlinks=(), *, canonical_notes=None):
     """Return blocking issues, formatting changes and per-source rel ID maps."""
+    if __package__:
+        from .comment_threads import EXT_CONTENT_TYPE
+    else:
+        from comment_threads import EXT_CONTENT_TYPE
     et, er = validate(expected)
     at, ar = validate(actual)
     # Validate every relationship, including those belonging to ignored custom
@@ -574,7 +802,7 @@ def compare(expected, actual, manifest_name, recovered_hyperlinks=()):
         'application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml',
-        'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml',
+        EXT_CONTENT_TYPE,
         'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml',
         'application/vnd.openxmlformats-officedocument.wordprocessingml.people+xml',
@@ -602,6 +830,13 @@ def compare(expected, actual, manifest_name, recovered_hyperlinks=()):
         old_kept = {k:v for k,v in old.items() if keep(v)}
         new_kept = {k:(v[0],media_map.get(v[1],v[1]),v[2]) for k,v in new.items() if keep(v)}
         if source == 'word/document.xml':
+            if source in expected and source in actual:
+                fragments = _split_hyperlink_fragments(expected[source], actual[source], old_kept, new_kept)
+                if fragments:
+                    maps['__hyperlink_fragments__:' + source] = {
+                        ident: fragment for ident, (_, fragment) in fragments.items()}
+                    for ident, (target, _) in fragments.items():
+                        new_kept[ident] = (EXTERNAL_HYPERLINK, target, 'External')
             for value in recovered_hyperlinks:
                 matches=[ident for ident,rel in old_kept.items() if rel == value]
                 if len(matches)==1 and value not in new_kept.values():
@@ -622,7 +857,16 @@ def compare(expected, actual, manifest_name, recovered_hyperlinks=()):
             issues.append({'reason':'UNREPRESENTED_RELATIONSHIP_CHANGE','part':source or '/'})
         maps[source] = mapping
         maps['__baseline__:'+source] = baseline_mapping
+    # Use validated internal targets, including renamed and newly added stories.
+    story_types = {R + '/' + kind for kind in ('header', 'footer', 'footnotes', 'endnotes', 'comments')}
+    stories = {target for typ, target, mode in ar.get('word/document.xml', {}).values()
+               if mode == 'Internal' and typ in story_types}
     for name in sorted(set(expected) | set(actual)):
+        story = None
+        if name in stories:
+            story = parse(actual[name])
+            if has_tracked_changes(story):
+                issues.append({'reason': 'TRACKED_CHANGES_PRESENT', 'part': name})
         if name in ('[Content_Types].xml','word/document.xml',manifest_name) or name.endswith('.rels') or ign(name):
             continue
         if name in format_parts and (name not in expected or name not in actual):
@@ -637,9 +881,20 @@ def compare(expected, actual, manifest_name, recovered_hyperlinks=()):
             if not equivalent(expected[name], actual[name], formatting=True): changes.append(name)
         elif name.startswith(('word/header','word/footer')) or name in ('word/footnotes.xml','word/endnotes.xml','word/comments.xml'):
             old = document_view(merge_text_runs(normalize_fields(normalize(parse(expected[name]), relmap=maps.get('__baseline__:'+name, {})))))
-            new = document_view(merge_text_runs(normalize_fields(normalize(parse(actual[name]), relmap=maps.get(name, {})))))
+            if story is None:
+                story = parse(actual[name])
+            new = document_view(merge_text_runs(normalize_fields(normalize(story, relmap=maps.get(name, {})))))
             if semantic(old) != semantic(new):
                 issues.append({'reason':'UNREPRESENTED_PART_CHANGE','part':name})
         elif expected[name] != actual[name]:
+            if (name == 'word/commentsExtended.xml'
+                    and et.get(name) == at.get(name) == EXT_CONTENT_TYPE
+                    and _same_comments_extension(expected[name], actual[name])):
+                continue
             issues.append({'reason':'UNREPRESENTED_PART_CHANGE','part':name})
+    if canonical_notes is not None and not rel_audit['warn']:
+        proven = _canonical_notes(expected, actual, er, ar, issues)
+        if proven:
+            canonical_notes.update(proven)
+            issues = [i for i in issues if i.get('part') not in proven]
     return issues, changes, maps

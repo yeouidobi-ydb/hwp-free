@@ -14,15 +14,22 @@ from __future__ import annotations
 
 import copy
 import io
+import re
 from difflib import SequenceMatcher
 from zipfile import ZipFile
 
 from lxml import etree as ET
 
 if __package__:
-    from .roundtrip_opc import normalize, document_view, select_alternates
+    from .docx_source import image_orientation
+    from . import row_height_bindings
+    from .hwpx_rt_tables import inserted_run_context, inherited_form_height, compacted_form_row, can_clone_row_paragraph, prepare_inserted_cell_paragraph
+    from .roundtrip_opc import normalize, document_view, select_alternates, row_height_warnings, semantic
 else:
-    from roundtrip_opc import normalize, document_view, select_alternates
+    from docx_source import image_orientation
+    import row_height_bindings
+    from hwpx_rt_tables import inserted_run_context, inherited_form_height, compacted_form_row, can_clone_row_paragraph, prepare_inserted_cell_paragraph
+    from roundtrip_opc import normalize, document_view, select_alternates, row_height_warnings, semantic
 
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 HP = 'http://www.hancom.co.kr/hwpml/2011/paragraph'
@@ -31,6 +38,7 @@ MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
 MAIN = 'word/document.xml'
 PH_TAB = '﷐'   # Unicode noncharacters: never present in documents
 PH_BR = '﷑'
+_INLINE_SEPARATOR = re.compile(f'([{PH_TAB}{PH_BR}])')
 
 
 def w(name):
@@ -75,8 +83,16 @@ GUIDANCE = {
     'TABLE_DELETED_NOT_APPLIED': 'Deleting a whole table is not applied to the original form. Delete it in Hancom Office, or use docx-to-hwpx (Mode A).',
     'OBJECT_ADDED_NOT_APPLIED': 'New objects are not copied into the original form. Add them in Hancom Office, or use docx-to-hwpx (Mode A).',
     'OBJECT_CHANGED_NOT_APPLIED': 'Changes to an existing object are not applied. Change it in Hancom Office, or use docx-to-hwpx (Mode A).',
+    'CHART_REFERENCE_NOT_APPLIED': 'The form keeps the original chart here. Change the chart in Hancom Office.',
+    'PICTURE_CONTENT_NOT_APPLIED': 'The form keeps the original picture here. Replace it in Hancom Office, or use docx-to-hwpx (Mode A).',
+    'PICTURE_TRANSFORM_NOT_APPLIED': 'The form keeps the original picture orientation. Adjust rotation or flipping in Hancom Office.',
+    'PICTURE_CROP_NOT_APPLIED': 'The form keeps the original picture crop. Adjust the crop in Hancom Office.',
+    'PICTURE_SIZE_NOT_APPLIED': 'The form keeps the original picture size. Resize it in Hancom Office, or use docx-to-hwpx (Mode A).',
+    'PICTURE_POSITION_NOT_APPLIED': 'The original form keeps the picture position. Move the picture in Hancom Office, or use docx-to-hwpx (Mode A).',
     'PICTURE_INSERT_NOT_APPLIED': 'Pictures added in Word are not copied into the original form yet. Add them in Hancom Office, or use docx-to-hwpx (Mode A).',
     'FIELD_NOT_APPLIED': 'Links and fields added in Word are not applied; their visible text is kept. Add the link in Hancom Office if needed.',
+    'NOTE_REFERENCE_NOT_APPLIED': 'The original footnote and endnote references were kept. Check their IDs and positions in Hancom Office.',
+    'MEMO_RANGE_NOT_APPLIED': 'The original memo references and ranges were kept. Check their IDs and ranges in Hancom Office.',
     'NOTE_NOT_APPLIED': 'Footnotes, endnotes and comments added in Word are not applied. Add them in Hancom Office.',
     'EQUATION_NOT_APPLIED': 'Equations added in Word are not applied. Add them in Hancom Office.',
     'SECTION_BREAK_NOT_APPLIED': 'Section breaks added in Word are not applied. Add them in Hancom Office.',
@@ -85,17 +101,21 @@ GUIDANCE = {
     'SYMBOL_NOT_APPLIED': 'Symbols inserted with a symbol font are not applied. Type the character directly instead.',
     'TABLE_ROW_CHANGE_AMBIGUOUS': 'Rows were changed in a way that cannot be matched to the original rows. Add or delete whole rows only, or use docx-to-hwpx (Mode A).',
     'ROW_REPLACEMENT_AMBIGUOUS': 'Rows were replaced, so it is unclear which original rows remain. Add or delete rows separately, or use docx-to-hwpx (Mode A).',
-    'ROW_ORDER_CHANGED': 'Rows were reordered. Keep the original order, or use docx-to-hwpx (Mode A).',
-    'CELL_STRUCTURE_CHANGED': 'Cells were added, deleted, merged or split. Only whole rows can be added or deleted; change columns and merges in Hancom Office.',
+    'ROW_ORDER_CHANGED': 'The new row order could not be matched safely. Keep every row bookmark and move vertically merged rows together.',
+    'CELL_STRUCTURE_CHANGED': 'The edited cells could not be matched safely to the original grid. Check the columns and merges in Hancom Office.',
     'TABLE_ANCHOR_AMBIGUOUS': 'This table cannot be matched to one table in the original form. Use docx-to-hwpx (Mode A) for this change.',
-    'VERTICAL_MERGE_ROW_UNSUPPORTED': 'Adding or deleting rows across a vertically merged cell is not supported yet. Change these rows in Hancom Office.',
-    'VERTICAL_MERGE_ORIGIN_DELETED': 'The deleted row holds the top of a vertically merged cell that continues below it, so its text would be lost. Delete the rows below it instead, or change these rows in Hancom Office.',
+    'VERTICAL_MERGE_ROW_UNSUPPORTED': 'The edited rows could not be matched safely across a vertical merge. Check these rows in Hancom Office.',
+    'VERTICAL_MERGE_ORIGIN_DELETED': 'The next row could not be confirmed to retain the merged cell and its contents. Check the merge in Hancom Office.',
     'NESTED_TABLE_ROW_UNSUPPORTED': 'A row with a table inside a cell cannot be added or deleted next to a vertically merged cell. Change these rows in Hancom Office.',
     'VERTICAL_MERGE_STRUCTURE_MISMATCH': 'The merged cells of the result would not match your Word document, so nothing was written. Change the merged rows in Hancom Office.',
     'INSERTED_ROW_NOT_A_SAFE_CLONE': 'The new row does not match the row next to it in the original form. Insert rows with Word\'s Insert Row command next to a plain row.',
-    'INSERTED_ROW_CONTENT_NOT_APPLIED': 'The new row holds a table, picture or other object that is not copied. Keep new rows to text only.',
+    'INSERTED_ROW_CONTENT_NOT_APPLIED': 'The new row holds an unsupported object. Use plain text, an inline PNG or JPEG, or a simple text table.',
     'ROW_DELETE_UNSAFE': 'This row cannot be deleted safely from the original form. Delete it in Hancom Office.',
     'TABLE_PROPERTIES_CHANGED': 'Table widths, borders or other table settings were changed. The original form keeps its own table settings; undo the change, or make it in Hancom Office.',
+    'SECTION_REFERENCE_NOT_APPLIED': 'The split form inherits the original headers and footers. Change the references in Hancom Office.',
+    'SECTION_TITLE_PAGE_NOT_APPLIED': 'The form keeps its original Different First Page setting for headers and footers. Change this setting in Hancom Office.',
+    'SECTION_SETTING_NOT_APPLIED': 'This section setting cannot be preserved when splitting the form. Change it in Hancom Office.',
+    'SECTION_START_NOT_APPLIED': 'This section start type cannot be preserved when splitting the form.',
     'SECTION_PROPERTIES_CHANGED': 'Page size, margins or columns were changed. The original form keeps its own page settings; undo the change, or make it in Hancom Office.',
     'TEXTBOX_VARIANTS_DIFFER': 'Word saved two different versions of the same text box. Edit the text box in Hancom Office, or use docx-to-hwpx (Mode A).',
     'TEXT_NOT_CONSERVED': 'The result was checked against your Word document and some content would be lost, so nothing was written. Please report this case.',
@@ -691,6 +711,24 @@ def _safe_text_paragraph(node):
     return True
 
 
+_NOTE_MARKS = {w('footnoteReference'): 'footnote', w('endnoteReference'): 'endnote',
+               w('commentReference'): 'memo', w('commentRangeStart'): 'memo', w('commentRangeEnd'): 'memo'}
+
+
+def _note_marks(paragraph):
+    if __package__:
+        from .hwpx_rt_notes import _word_offsets
+    else:
+        from hwpx_rt_notes import _word_offsets
+    marks = {}
+    def hit(node, offset):
+        kind = _NOTE_MARKS.get(node.tag)
+        if kind:
+            marks.setdefault(kind, {}).setdefault(_local(node.tag), []).append((node.get(w('id')), offset))
+    _word_offsets(paragraph, hit)
+    return marks
+
+
 class Planner:
     def __init__(self, bmodel, cmodel, records, src, source_records):
         self.bbody, self.btables, self.banchors = bmodel
@@ -704,7 +742,6 @@ class Planner:
         self.raw_table = None     # current view table -> the same w:tbl with its formatting
         self.docx = None          # Stage F4: edited DOCX parts, its raw document and relationship resolver
         self.raw_root = None
-        self.raw_rel = None
         # Stage C: tables whose rows change around vertical merges.
         self._tolerant = set()    # id(baseline w:tbl) whose vMerge marks are compared as a whole
         self._border_rows = {}    # id(baseline w:tbl) -> current rows next to an added or deleted row
@@ -712,9 +749,11 @@ class Planner:
         # Stage F2: column edits and table settings.
         self._regrid = {}         # id(baseline w:tbl) -> RegridPlan (or Refusal) for the table
         self.table_checks = []    # (template hp:tbl, current Table) for the table gate
+        self.ignored_cell_widths = 0
         self.pair_nodes = {}      # id(current view w:p) -> (anchor, loc) of a paired anchored paragraph (F3)
         self.section_pairs = []   # (baseline, current) w:sectPr of section breaks paired by _plan_marks (F3)
         self.para_pairs = []      # (anchor, current view w:p) of every paired anchored paragraph
+        self.row_heights = {}
         self.view_norm = {}       # id(current view w:p) -> (view w:p, current_norm w:p); set by _run_aligned
         self.current_norm = None
         self._raw_index = None
@@ -947,6 +986,71 @@ class Planner:
             self.miss('UNANCHORED_PARAGRAPH_CHANGED', 'paragraph' if isinstance(b, Para) else 'object', loc,
                       typed or _block_text(b))
 
+    def plan_section_head_text(self, b, c, right, loc):
+        """Map the first body's plain text through its immediately following anchor."""
+        if (not all(isinstance(p, Para) for p in (b, c, right))
+                or len(right.anchors) != 1 or not b.tokens or not c.tokens or b.tokens == c.tokens):
+            return False
+        name = right.anchors[0]
+        owners = self.canchors.get(name, ())
+        if (len(owners) != 1 or self.banchors.get(name) != [right]
+                or right.ends.count(name) != 1 or owners[0].ends.count(name) != 1):
+            return False
+        current, current_right = self.norm_paragraph(c.node), self.norm_paragraph(owners[0].node)
+        if (current is None or current_right is None or current.getparent().tag != w('body')
+                or current.getprevious() is not None or current.getnext() is not current_right
+                or b.node.getprevious() is not None or b.node.getnext() is not right.node):
+            return False
+        if _canon(b.node.find(w('pPr'))) != _canon(c.node.find(w('pPr'))):
+            return False
+        for paragraph in (b, c):
+            if paragraph.anchors or paragraph.ends or paragraph.extras:
+                return False
+            if any(mark in paragraph.tokens for mark in ('\t', '\r', '\n', PH_TAB, PH_BR)):
+                return False
+            if len(paragraph.node.findall(w('pPr'))) > 1:
+                return False
+            for child in paragraph.node:
+                if child.tag == w('pPr'):
+                    continue
+                if child.tag != w('r') or any(text.tag != w('t') or len(text) for text in child):
+                    return False
+        neighbour = self.src.get(name)
+        node = neighbour.getprevious() if neighbour is not None else None
+        if node is None or node.tag != h('p') or not _first_in_section(node) or node in self.source_records:
+            return False
+        runs = [x for x in node if x.tag != h('linesegarray')]
+        if len(runs) < 2 or any(r.tag != h('run') for r in runs):
+            return False
+        head = runs[0]
+        if (len(head) < 3 or head[0].tag != h('secPr') or head[1].tag != h('ctrl')
+                or len(head[1]) != 1 or head[1][0].tag != h('colPr')
+                or any(x.tag != h('ctrl') or len(x) != 1 or x[0].tag not in (h('header'), h('footer'))
+                       for x in head[2:])
+                or any(t.tag != h('t') or len(t) for r in runs[1:] for t in r)):
+            return False
+        # A matching caption in a header or footer leaves the old projection
+        # ambiguous. Require the body text to have its own source match.
+        if any(''.join(p.itertext(h('t'))) == b.tokens for p in head.iter(h('p'))):
+            return False
+        # Source text indices include nested story text. Record only the
+        # direct body text slots.
+        segments = []
+        offset = 0
+        for index, t in enumerate(node.iter(h('t'))):
+            if t.getparent().getparent() is not node:
+                continue
+            value = t.text or ''
+            segments.append({'text_index': index, 'text': value, 'start': offset, 'end': offset + len(value)})
+            offset += len(value)
+        if ''.join(s['text'] for s in segments) != b.tokens:
+            return False
+        rec = {'text': b.tokens, 'segments': segments}
+        if not _writable(node, rec, c.tokens, fresh=False):
+            return False
+        self.ops.append({'op': 'set_section_head_text', 'node': node, 'record': rec, 'tokens': c.tokens, 'loc': loc})
+        return True
+
     def gap(self, Bg, Cg, loc, entries, deletions, left=None, right=None):
         if not Bg and not Cg:
             return True
@@ -975,6 +1079,10 @@ class Planner:
             N = [k for k in N if k not in roles]
         if Uu:
             if not M and self.blank_gap(Bg, Cg, loc, entries, left, right):
+                return True
+            if (loc == ('body',) and left is None and len(Bg) == len(Cg) == 1
+                    and self.plan_section_head_text(Bg[0], Cg[0], right, loc)):
+                entries.append(['unknown_same', Cg[0], Bg[0]])
                 return True
             typed = _block_text(Cg[N[0]]) if N else None
             for b in Uu:
@@ -1090,6 +1198,9 @@ class Planner:
         anchored_b = [b for b in B if isinstance(b, Para) and b.anchors and b.anchors[0] in self.src]
         for k, entry in enumerate(entries):
             role, c, b = entry
+            if ((role in ('pair', 'boxpair', 'unknown_same') and isinstance(b, Para) and isinstance(c, Para))
+                    or (role == 'unknown_same' and isinstance(b, Table) and isinstance(c, Table))):
+                self.check_note_marks(b, c, loc, k)
             if role == 'pair':
                 self.pair(b, c, loc)
                 continue
@@ -1205,6 +1316,36 @@ class Planner:
                          'neighbour': neighbour, 'loc': loc, 'in_cell': loc[0] != 'body', 'first': False})
         return True
 
+    def check_note_marks(self, b, c, loc, index):
+        # Matched unanchored tables bypass pair(), including all their cells.
+        # Use paragraph-local offsets so edits in neighbouring text don't move marks.
+        if next(b.node.iter(*_NOTE_MARKS), None) is None:
+            return
+        for n, (old, new) in enumerate(zip(self.deep_paras(b), self.deep_paras(c))):
+            before = _note_marks(old.node)
+            if not before:
+                continue
+            after = _note_marks(new.node)
+            for kind, marks in before.items():
+                if marks == after.get(kind):
+                    continue
+                reason = 'MEMO_RANGE_NOT_APPLIED' if kind == 'memo' else 'NOTE_REFERENCE_NOT_APPLIED'
+                where = _where(loc) + f', paragraph {index + 1}'
+                if isinstance(c, Table):
+                    cell = next(new.node.iterancestors(w('tc')))
+                    row = cell.getparent()
+                    table = row.getparent()
+                    where = _where(('tbl', new.tables[-1].ordinal, 'row', table.findall(w('tr')).index(row),
+                                    'cell', row.findall(w('tc')).index(cell)))
+                edited = after.get(kind, {})
+                def offsets(markers):
+                    return {tag: [offset for _, offset in values] for tag, values in markers.items()}
+                detail = ('Marker positions match, but the changed IDs could not be verified.'
+                          if offsets(marks) == offsets(edited) else 'Marker positions or counts differ.')
+                # An annotation mismatch must not excuse unrelated missing text.
+                self.miss(reason, 'note', ('annotation', index, 'paragraph', n), where=where,
+                          note_kind=kind, original=marks, edited=edited, detail=detail)
+
     def pair(self, b, c, loc):
         if isinstance(b, Table) and isinstance(c, Table):
             self.table(b, c); return
@@ -1305,6 +1446,16 @@ class Planner:
                 return None
             target, raw_id, fixed = found
             op['pictures'].append((offset, fixed, target))
+        if pictures:
+            # This paragraph had no prior picture. Match its planned drawings
+            # back to the actual XML nodes, never by media identity alone.
+            raw = self.raw_paragraph(c.node)
+            if raw is not None:
+                added = [item[2] for item in paragraph_inserts(raw) if item[0] == 'picture']
+                def embeds(drawing):
+                    return [b.get('{%s}embed' % REL) for b in drawing.iter('{%s}blip' % DML)]
+                if [embeds(d) for d in added] == [embeds(d) for _, d, _ in op['pictures']]:
+                    op['added_drawings'] = added
         return op
 
     def new_rich_objects(self, b, c, loc):
@@ -1347,7 +1498,7 @@ class Planner:
             if '\t' in c.tokens or '\n' in c.tokens or docx_text(raw_p) != c.tokens:
                 return None
         try:
-            items = _rich_items(raw_p, self.docx, self.raw_rel)
+            items = _rich_items(raw_p, self.docx)
         except (ValueError, KeyError, ET.XMLSyntaxError):
             return None
         if items is None or Counter(i['kind'] for i in items) != want:
@@ -1403,18 +1554,19 @@ class Planner:
     def _plan_regrid(self, bt, ct, st):
         """Stage F2: a RegridPlan when Word moved column edges or changed cell structure.
 
-        Tried only where some row's geometry differs (rows whose edges agree
-        within tolerance never change the template). A Refusal is kept so the
+        Compare both cell edges and individual column widths when the
+        table width is fixed. A Refusal is kept so the
         row reports can name why; the rows are then reported as before.
         """
         if st is None or len(bt.rows) != len(ct.rows) or not bt.rows:
             return None
-        if all(_same_geometry(bt.node, a, ct.node, b) is True for a, b in zip(bt.rows, ct.rows)):
-            return None
         if __package__:
-            from .hwpx_rt_tables import plan_regrid, section_text_width
+            from .hwpx_rt_tables import fixed_width_shifts, plan_regrid, section_text_width
         else:
-            from hwpx_rt_tables import plan_regrid, section_text_width
+            from hwpx_rt_tables import fixed_width_shifts, plan_regrid, section_text_width
+        if (all(_same_geometry(bt.node, a, ct.node, b) is True for a, b in zip(bt.rows, ct.rows))
+                and not fixed_width_shifts(bt.node, ct.node)):
+            return None
         try:
             width = section_text_width(st.getroottree().getroot())
         except (ValueError, TypeError, AttributeError):
@@ -1434,6 +1586,12 @@ class Planner:
         if outcome is None or st is None:
             return
         identity, plan = outcome
+        if identity and plan is None:
+            if __package__:
+                from .hwpx_rt_tables import preferred_width_changes
+            else:
+                from hwpx_rt_tables import preferred_width_changes
+            self.ignored_cell_widths += preferred_width_changes(bt.node, ct.node)
         items = [u for u in self.unapplied[start:]
                  if u['reason'] == 'TABLE_PROPERTIES_CHANGED' and list(u['locator'][:2]) == list(tloc)]
         if plan is not None:
@@ -1485,6 +1643,7 @@ class Planner:
             self.container(blocks, cc.blocks, loc + ('cell', k))
 
     def _table_rows(self, bt, ct):
+        property_start = len(self.unapplied)
         tloc = ('tbl', ct.ordinal)
         if _canon(bt.node.find(w('tblPr'))) != _canon(ct.node.find(w('tblPr'))):
             # Table settings belong to the template; a change is reported, not dropped silently.
@@ -1503,6 +1662,7 @@ class Planner:
                 bsrc.append(None)
         if srows is not None and len(srows) == len(bt.rows) and any(x is not None and x is not srows[i] for i, x in enumerate(bsrc)):
             srows = None  # anchor rows disagree with positions: no structural edits
+        bt, promoted = self._promoted_origins(st, srows, bsrc, bt, ct)
         cmap = {}
         for j, row in enumerate(ct.rows):
             for n in self.direct_anchors(row):
@@ -1531,6 +1691,8 @@ class Planner:
                 self.miss('ANCHOR_MOVED', 'row', tloc + ('row', j), _row_text(ct.rows[j]), scope=tloc); return
         ordered = sorted(pairs.items())
         if [j for _, j in ordered] != sorted(j for _, j in ordered):
+            if self._reorder_rows(bt, ct, st, srows, bsrc, pairs, tloc, property_start):
+                return False, None
             self.miss('ROW_ORDER_CHANGED', 'row', tloc, _row_text(ct.rows[_first_moved(ordered)]), scope=tloc); return
         entries = []; deletes = []
         bounds = [(-1, -1)] + ordered + [(len(bt.rows), len(ct.rows))]
@@ -1541,8 +1703,21 @@ class Planner:
                     return
             if i1 < len(bt.rows):
                 entries.append(['pair', j1, i1])
+        if deletes and len(bt.rows) == len(ct.rows):
+            # A row moved across an anchored neighbour can lose its bookmarks
+            # in Word. Recreating it from the neighbour would copy the wrong
+            # cell formatting. Content alone cannot prove its identity.
+            lost = {bt.rows[i].sig() for i in deletes if self.direct_anchors(bt.rows[i])}
+            for role, j, *_ in entries:
+                if role == 'insert' and ct.rows[j].sig() in lost:
+                    self.miss('ROW_ORDER_CHANGED', 'row', tloc + ('row', j), _row_text(ct.rows[j]), scope=tloc)
+                    return
         node_of = lambda e: bsrc[e[2]] if e[0] in ('pair', 'same') and e[2] is not None else None
         b2c = {e[2]: e[1] for e in entries if e[0] in ('pair', 'same') and e[2] is not None}
+        if promoted and (set(deletes) != promoted.keys() or len(b2c) != len(ct.rows)
+                         or any(i in promoted for i in b2c)):
+            self.miss('VERTICAL_MERGE_ORIGIN_DELETED', 'row', tloc, _block_text(ct), scope=tloc)
+            return
         # Stage C: rows added or deleted in a table with vertical merges. Word
         # rewrites vMerge marks of the rows around them (a merge that shrinks to
         # one row loses its mark); the resulting merge structure is checked as a
@@ -1593,17 +1768,96 @@ class Planner:
             for ref, neighbour in options:
                 op, failure = self.plan_insert_row(st, srows, bt, ct, neighbour, j, ref, tloc, b2c)
                 if op is not None:
+                    explicit = self.row_heights.get(ct.rows[j].node)
+                    if explicit is not None and not inherited_form_height(
+                            self.row_heights, bt.rows[neighbour].node, ct.rows[j].node, srows[neighbour]):
+                        op['height'], op['exact_height'] = explicit
+                        op['custom_minimum'] = compacted_form_row(
+                            self.row_heights, bt.rows[neighbour].node, srows[neighbour])
+                    if __package__:
+                        from .hwpx_rt_tables import inserted_row_styles
+                    else:
+                        from hwpx_rt_tables import inserted_row_styles
+                    styles = inserted_row_styles(bt.rows[neighbour].node, ct.node, j)
+                    if styles is None:
+                        op, failure = None, ('TABLE_PROPERTIES_CHANGED',)
+                        continue
+                    if styles:
+                        op['cell_styles'] = styles
+                        if not any(table is st for table, _ in self.table_checks):
+                            self.table_checks.append((st, ct))
                     entry.extend([len(self.ops), neighbour])
                     self.ops.append(op)
+                    for spec in op['cells']:
+                        self.ops.extend(spec['additions'])
                     break
             if op is None:
                 self.miss(failure[0], 'row', tloc + ('row', j), _row_text(ct.rows[j]))
         for i in deletes:
-            self.plan_delete_row(st, srows, bsrc[i], bt, i, tloc)
+            self.plan_delete_row(st, srows, bsrc[i], bt, i, tloc, successor=promoted.get(i))
         if merge_table and not any(u.get('kind') in ('row', 'table') and _related(u.get('locator') or [], tloc)
                                    for u in self.unapplied[misses:]):
             self.merge_checks.append((st, ct))
         return identity, None
+
+    def _reorder_rows(self, bt, ct, st, srows, bsrc, pairs, tloc, property_start):
+        """Move whole template rows only for a complete permutation of anchored rows."""
+        if srows is None or bsrc != srows or len(bt.rows) != len(ct.rows):
+            return False
+        if __package__:
+            from .hwpx_rt_order import complete_continuations, project_order
+        else:
+            from hwpx_rt_order import complete_continuations, project_order
+        grid = _grid(st, srows)
+        if grid is None:
+            return False
+        bg, cg = bt.node.find(w('tblGrid')), ct.node.find(w('tblGrid'))
+        if len(pairs) != len(bt.rows):
+            if bg is None or cg is None or len(bg) <= len(cg):
+                return False
+            pairs = complete_continuations(pairs, bt, ct, grid)
+            if pairs is None:
+                return False
+        order = sorted(pairs, key=pairs.get)
+        split = any(pairs[c['row'] + k] != pairs[c['row']] + k
+                    for c in grid for k in range(1, c['rs']))
+        if split or _canon(bg) != _canon(cg):
+            result = project_order(st, bt, ct, grid, pairs, order)
+            if result is None:
+                return False
+            baseline, plan, resized, fresh = result
+            self.ops.append({'op': 'table_regrid', 'table': st, 'plan': plan, 'order': order,
+                             'resized': resized, 'fresh': fresh, 'loc': tloc})
+            self.merge_checks.append((st, ct))
+            for j, i in enumerate(order):
+                self.row_pair_regrid(bt.rows[i], ct.rows[j], tloc + ('row', j), plan.rows[j])
+            projected = copy.copy(bt)
+            projected.node = baseline
+            projected.rows = [bt.rows[i] for i in order]
+            self._table_properties(projected, ct, st, (True, plan), tloc, property_start)
+            return True
+        # Pairing already excludes duplicate destinations. Require each row to
+        # retain its own anchors in the same cells, even if their text changed.
+        def cell_anchors(row):
+            return [[n for p in c.blocks if isinstance(p, Para) for n in p.anchors] for c in row.cells]
+
+        for j, i in enumerate(order):
+            before, after = bt.rows[i], ct.rows[j]
+            if (before.shape() != after.shape() or cell_anchors(before) != cell_anchors(after)
+                    or _same_geometry(bt.node, before, ct.node, after) is not True):
+                return False
+        if __package__:
+            from .hwpx_rt_tables import preferred_width_changes
+        else:
+            from hwpx_rt_tables import preferred_width_changes
+        baseline = copy.deepcopy(bt.node)
+        _permute_rows(baseline, w('tr'), order)
+        self.ignored_cell_widths += preferred_width_changes(baseline, ct.node)
+        self.ops.append({'op': 'reorder_rows', 'table': st, 'order': order, 'loc': tloc})
+        self.merge_checks.append((st, ct))
+        for j, i in enumerate(order):
+            self.row_pair(bt.rows[i], ct.rows[j], tloc + ('row', j), bt, ct)
+        return True
 
     def row_gap(self, bt, ct, Bg, Cg, tloc, entries, deletes):
         U = [i for i in Bg if not self.direct_anchors(bt.rows[i])]
@@ -1668,6 +1922,35 @@ class Planner:
         merged, why = self._plan_insert_merged(st, srows, bt, ct, neighbour, j, ref, tloc, b2c)
         return (merged, None) if merged is not None else (None, why)
 
+    def _row_cell_content(self, cell, loc, neighbour):
+        """Plan objects only in fresh paragraphs of an otherwise safe row clone."""
+        values = []
+        additions = []
+        for block in cell.blocks:
+            if isinstance(block, Para):
+                if block.extras:
+                    empty = Para(ET.Element(w('p')), '', [], ['#row'], [])
+                    op = self.new_objects(empty, block, loc)
+                    if (not op or op['links'] or len(op['pictures']) != 1 or not op.get('added_drawings')
+                            or block.anchors or '\t' in block.tokens or '\n' in block.tokens):
+                        return None
+                    _, drawing, target = op['pictures'][0]
+                    if drawing.find(_WP + 'inline') is None or not target.lower().endswith(('.png', '.jpg', '.jpeg')):
+                        return None
+                    op['row_paragraph'] = len(values)
+                    additions.append(op)
+                values.append(block.tokens)
+            elif (isinstance(block, Table) and self.raw_table is not None and not self.anchored(block)
+                  and block is not cell.blocks[-1] and not any(op['op'] == 'row_table' for op in additions)
+                  and all(not c.vcont and c.span == 1 and all(isinstance(p, Para) and not p.extras for p in c.blocks)
+                          for row in block.rows for c in row.cells)):
+                additions.append({'op': 'row_table', 'table': self.raw_table(block), 'neighbour': neighbour,
+                                  'in_cell': True, 'loc': loc, 'row_paragraph': len(values)})
+            else:
+                return None
+        return {'values': values or [''], 'additions': additions,
+                'word_paragraphs': [b.node for b in cell.blocks if isinstance(b, Para)] or [None]}
+
     def _plan_insert_merged(self, st, srows, bt, ct, neighbour, j, ref, tloc, b2c):
         loc = tloc + ('row', j)
         crow = ct.rows[j]
@@ -1715,11 +1998,14 @@ class Planner:
                 return None, ('NESTED_TABLE_ROW_UNSUPPORTED',)
             if not _clonable_cell(tc, self.source_records):
                 return None, ('INSERTED_ROW_NOT_A_SAFE_CLONE',)
-            if any(not isinstance(b, Para) or b.extras for b in cc.blocks):
-                return None, ('INSERTED_ROW_CONTENT_NOT_APPLIED',)
             paras = tc.find(h('subList')).findall(h('p'))
+            if not all(can_clone_row_paragraph(p) for p in paras):
+                return None, ('INSERTED_ROW_NOT_A_SAFE_CLONE',)
             names = [self.source_records.get(p) for p in paras]
-            values = [b.tokens for b in cc.blocks] or ['']
+            spec = self._row_cell_content(cc, loc + ('cell', len(cells)), paras[0])
+            if spec is None:
+                return None, ('INSERTED_ROW_CONTENT_NOT_APPLIED',)
+            values = spec['values']
             fresh = []
             for idx, value in enumerate(values):
                 k = min(idx, len(names) - 1)
@@ -1737,7 +2023,7 @@ class Planner:
                     return None, ('TEXT_NOT_REPRESENTABLE',)
             if len(values) > len(names) and not _safe_text_paragraph(paras[-1]):
                 return None, ('PARAGRAPH_INSERT_TEMPLATE_UNSAFE',)
-            cells.append({'source': tc, 'names': names, 'values': values, 'fresh': fresh})
+            cells.append({'source': tc, 'names': names, 'fresh': fresh, **spec})
         return {'op': 'insert_row', 'merged': True, 'table': st, 'clone_row': srows[neighbour], 'ref': ref,
                 'cells': cells, 'grow': [g['tc'] for g in crossing], 'height': height, 'boundary': boundary,
                 'loc': loc}, None
@@ -1773,24 +2059,139 @@ class Planner:
             return None, ('INSERTED_ROW_NOT_A_SAFE_CLONE',)
         cells = []
         for tc, cc in zip(tcells, crow.cells):
-            if any(not isinstance(b, Para) or b.extras for b in cc.blocks):
-                return None, ('INSERTED_ROW_CONTENT_NOT_APPLIED',)
             tparas = tc.find(h('subList')).findall(h('p'))
+            if not all(can_clone_row_paragraph(p) for p in tparas):
+                return None, ('INSERTED_ROW_NOT_A_SAFE_CLONE',)
             names = [self.source_records.get(p) for p in tparas]
             if not names or any(n is None for n in names):
                 return None, ('INSERTED_ROW_NOT_A_SAFE_CLONE',)
-            values = [b.tokens for b in cc.blocks] or ['']
+            spec = self._row_cell_content(cc, loc + ('cell', len(cells)), tparas[0])
+            if spec is None:
+                return None, ('INSERTED_ROW_CONTENT_NOT_APPLIED',)
+            values = spec['values']
             for idx, value in enumerate(values):
                 name = names[min(idx, len(names) - 1)]
                 if not _writable(self.src[name], self.records[name], value, fresh=idx >= len(names)):
                     return None, ('TEXT_NOT_REPRESENTABLE',)
             if len(values) > len(names) and not _safe_text_paragraph(self.src[names[-1]]):
                 return None, ('PARAGRAPH_INSERT_TEMPLATE_UNSAFE',)
-            cells.append({'names': names, 'values': values})
+            cells.append({'names': names, **spec})
         return {'op': 'insert_row', 'table': st, 'clone_row': template_row, 'ref': ref, 'cells': cells, 'loc': loc,
                 'boundary': boundary}, None
 
-    def plan_delete_row(self, st, srows, source_row, bt, i, tloc):
+    def _promoted_origins(self, st, srows, bsrc, bt, ct):
+        """Pair surviving rows with the merge origins they inherited.
+
+        The other columns must independently identify the row below the deletion.
+        Change only the comparison model. The actual template cells move at apply.
+        """
+        unchanged = bt, {}
+        if (not srows or len(bt.rows) <= len(ct.rows) or bsrc != srows
+                or not any(_has_row_span(r) for r in srows)):
+            return unchanged
+        # A promoted anchor is from an earlier row than the surviving row.
+        # Confirm the latter independently in a non-promoted column below.
+        owner = {n: i for i, row in enumerate(bt.rows) for n in self.direct_anchors(row)}
+        kept = [max((owner[n] for n in self.direct_anchors(row) if n in owner), default=-1)
+                for row in ct.rows]
+        if -1 in kept and len(bt.rows) == len(ct.rows) + 1:
+            # A single witnessed shift also determines unanchored rows.
+            shift = next((j for j, i in enumerate(kept) if i == j + 1), None)
+            if shift is not None:
+                kept = [i if i >= 0 else j + (j >= shift) for j, i in enumerate(kept)]
+        if not kept or kept[0] < 0 or any(a >= b for a, b in zip(kept, kept[1:])):
+            return unchanged
+        deleted = set(range(len(srows))).difference(kept)
+        if not any(_has_row_span(srows[i]) for i in deleted):
+            return unchanged
+        grid = _grid(st, srows)
+        heights = {i: _row_height(srows[i]) for i in deleted}
+        if not grid or not all(heights.values()) or any(srows[i].find('.//' + h('tbl')) is not None for i in deleted):
+            return unchanged
+        # Word normalization can collapse a grid line unused by every row.
+        # Match visible cells by their original HWPX slots, not normalized spans.
+        columns = [[] for _ in srows]
+        for g in grid:
+            for i in range(g['row'], g['row'] + g['rs']):
+                columns[i].append(g['col'])
+        if any(len(cols) != len(row.cells) for cols, row in zip(columns, bt.rows)):
+            return unchanged
+        slots = [dict(zip(sorted(cols), row.cells)) for cols, row in zip(columns, bt.rows)]
+        by_target = {}
+        successors = dict.fromkeys(deleted)
+        transferred = set()
+        for g in grid:
+            i, col = g['row'], g['col']
+            if i not in deleted or g['rs'] == 1:
+                continue
+            covered = range(i, i + g['rs'])
+            remaining = [r for r in covered if r not in deleted]
+            if not remaining or not _clonable_cell(g['tc'], self.source_records):
+                return unchanged
+            height = g['tc'].find(h('cellSz')).get('height', '')
+            if not height.isdigit() or int(height) <= sum(heights.get(r, 0) for r in covered):
+                return unchanged
+            target = remaining[0]
+            successors[i] = srows[target]
+            start = slots[i][col]
+            transferred.add(start)
+            by_target.setdefault(target, {})[col] = start, len(remaining)
+        model = copy.copy(bt)
+        model.rows = list(bt.rows)
+        for i in deleted:
+            row = bt.rows[i]
+            model.rows[i] = Row(row.node, [c for c in row.cells if c not in transferred])
+            if any(n in self.canchors for n in self.direct_anchors(model.rows[i])):
+                return unchanged
+        for j, i in enumerate(kept):
+            if i not in by_target:
+                continue
+            current = ct.rows[j]
+            if len(slots[i]) != len(current.cells):
+                return unchanged
+            cells = []
+            identified = False
+            for (col, lower), edited in zip(slots[i].items(), current.cells):
+                if col in by_target[i]:
+                    start, count = by_target[i][col]
+                    cell = self._inherited_cell(start, lower, edited, count)
+                    if cell is None:
+                        return unchanged
+                    cells.append(cell)
+                else:
+                    names = {n for b in lower.blocks if isinstance(b, Para) for n in b.anchors}
+                    if any(names.intersection(b.anchors) for b in edited.blocks if isinstance(b, Para)):
+                        identified = True
+                    cells.append(lower)
+            paired = Row(bt.rows[i].node, cells)
+            if not identified or _same_geometry(bt.node, paired, ct.node, current) is not True:
+                return unchanged
+            model.rows[i] = paired
+        return model, successors
+
+    def _inherited_cell(self, start, lower, edited, count):
+        if (not lower.vcont or start.vcont or edited.vcont or start.span != lower.span
+                or edited.span != start.span or len(start.blocks) != len(edited.blocks)):
+            return None
+        merge = edited.node.find(w('tcPr') + '/' + w('vMerge'))
+        if (merge is not None) != (count > 1) or (merge is not None and merge.get(w('val')) != 'restart'):
+            return None
+        for before, after in zip(start.blocks, edited.blocks):
+            if not isinstance(before, Para) or not isinstance(after, Para) or before.extras or after.extras:
+                return None
+            if after.anchors != before.anchors and (after.anchors or any(n in self.canchors for n in before.anchors)):
+                return None
+            if before.tokens != after.tokens and (not after.tokens.strip() or not after.anchors):
+                return None
+        # An unchanged blank continuation is a placeholder, not a request
+        # to reset the paragraph style of an empty merge origin.
+        if (len(lower.blocks) == len(edited.blocks) == 1 and not edited.blocks[0].tokens
+                and not edited.blocks[0].anchors and isinstance(lower.blocks[0], Para)
+                and _canon(lower.blocks[0].node) == _canon(edited.blocks[0].node)):
+            return Cell(start.node, lower.blocks, False, start.span)
+        return start
+
+    def plan_delete_row(self, st, srows, source_row, bt, i, tloc, *, successor=None):
         loc = tloc
         text = _row_text(bt.rows[i])
         if st is None or srows is None or source_row is None or len(srows) != len(bt.rows):
@@ -1817,7 +2218,8 @@ class Planner:
         grid = _grid(st, srows)
         if grid is None:
             self.miss('VERTICAL_MERGE_ROW_UNSUPPORTED', 'row', loc, text); return
-        if any(g['row'] == index and g['rs'] > 1 for g in grid):
+        origins = [g['tc'] for g in grid if g['row'] == index and g['rs'] > 1]
+        if origins and successor is None:
             # The merged cell (and its text) starts in this row but continues below.
             self.miss('VERTICAL_MERGE_ORIGIN_DELETED', 'row', loc, text); return
         if any(x.tag == h('tbl') for x in source_row.iter() if x is not source_row):
@@ -1826,7 +2228,8 @@ class Planner:
         if height is None:
             self.miss('VERTICAL_MERGE_ROW_UNSUPPORTED', 'row', loc, text); return
         shrink = [g['tc'] for g in grid if g['row'] < index < g['row'] + g['rs']]
-        self.ops.append({'op': 'delete_row', 'merged': True, 'table': st, 'row': source_row, 'shrink': shrink,
+        self.ops.append({'op': 'delete_row', 'merged': True, 'table': st, 'row': source_row, 'shrink': shrink + origins,
+                         'promote': origins, 'successor': successor,
                          'height': height, 'loc': loc})
 
 
@@ -1875,6 +2278,12 @@ def _ends_with(rows, shapes):
     have = [tuple(c.vcont for c in r.cells) for r in rows]   # spans differ: Word re-derives the grid
     n = len(shapes)
     return bool(shapes) and len(have) > n and (have[:n] == shapes or have[-n:] == shapes)
+
+
+def _permute_rows(table, tag, order):
+    rows = table.findall(tag)
+    positions = iter(order)
+    table[:] = [rows[next(positions)] if node.tag == tag else node for node in table]
 
 
 def _first_moved(ordered):
@@ -2039,21 +2448,21 @@ def _replace(paragraph, rec, value):
 
 
 def _expand(paragraph):
-    for t in list(paragraph.iter(h('t'))):
-        value = t.text or ''
-        if PH_TAB not in value and PH_BR not in value:
-            continue
-        pieces = []; current = ''
-        for ch in value:
-            if ch in (PH_TAB, PH_BR):
-                pieces.append(current); pieces.append(ch); current = ''
-            else:
-                current += ch
-        pieces.append(current)
-        t.text = pieces[0]
-        for k in range(1, len(pieces), 2):
-            child = ET.SubElement(t, h('tab') if pieces[k] == PH_TAB else h('lineBreak'))
-            child.tail = pieces[k + 1] or None
+    """Expand tabs and line breaks inside each editable text slot."""
+    for text in paragraph.iter(h('t')):
+        # Original inline controls separate editable slots. Inserting at the
+        # selected slot leaves those controls and their ordering untouched.
+        for index, node in reversed(list(enumerate((text, *text)))):
+            attr = 'text' if index == 0 else 'tail'
+            initial, *pieces = _INLINE_SEPARATOR.split(getattr(node, attr) or '')
+            if not pieces:
+                continue
+            setattr(node, attr, initial or None)
+            for marker, tail in zip(pieces[::2], pieces[1::2]):
+                control = ET.Element(h('tab') if marker == PH_TAB else h('lineBreak'))
+                control.tail = tail or None
+                text.insert(index, control)
+                index += 1
 
 
 def _fresh_text(paragraph, value):
@@ -2074,7 +2483,9 @@ def write_tokens(paragraph, rec, tokens, *, fresh=False):
     """Write text, tabs and line breaks; keep run styles where the text segments allow."""
     structured = '\t' in tokens or '\n' in tokens
     encoded = tokens.replace('\t', PH_TAB).replace('\n', PH_BR)
-    if structured and (rec.get('kind') not in (None, 'text', 'empty') or PH_TAB in rec.get('text', '') or PH_BR in rec.get('text', '')):
+    original = rec.get('text', '')
+    if structured and (rec.get('kind') not in (None, 'text', 'empty', 'inline_spaces')
+                       or PH_TAB in original or PH_BR in original):
         if not fresh:
             return False
         if not _fresh_text(paragraph, encoded):
@@ -2154,15 +2565,17 @@ def _prepare_clone(clone):
             clone.set(attr, '0')
 
 
-def apply_ops(ops, roots, src, records, extra=None):
+def apply_ops(ops, roots, src, records, extra=None, additions=None, inserted_runs=None):
     """Apply a plan to freshly parsed template sections. Returns statistics.
 
     `extra` (stage D) builds new tables: {'build_table': op -> hp:p}.
     """
     if __package__:
-        from .hwpx_roundtrip import _fresh_paragraph_ids
+        from .hwpx_roundtrip import _fresh_paragraph_ids, _remove_cloned_row_controls
+        from .hwpx_rt_tables import reset_cloned_cell_identity
     else:
-        from hwpx_roundtrip import _fresh_paragraph_ids
+        from hwpx_roundtrip import _fresh_paragraph_ids, _remove_cloned_row_controls
+        from hwpx_rt_tables import reset_cloned_cell_identity
     stats = {'text': 0, 'paragraphs_inserted': 0, 'paragraphs_deleted': 0, 'rows_inserted': 0,
              'rows_deleted': 0, 'paragraphs_kept_empty': 0}
     notes = []
@@ -2180,6 +2593,9 @@ def apply_ops(ops, roots, src, records, extra=None):
             _prepare_clone(clone)
             if op.get('break'):
                 clone.set('pageBreak' if op['break'] == 'page' else 'columnBreak', '1')
+            if additions is not None and (op.get('cnode') is None or
+                                          op['cnode'].find(w('pPr') + '/' + w('pageBreakBefore')) is None):
+                additions.clear_inherited_page_break(clone)
             clones[k] = clone
             op['_placed'] = clone
         elif op['op'] == 'insert_table':
@@ -2188,6 +2604,7 @@ def apply_ops(ops, roots, src, records, extra=None):
             row = ET.Element(op['clone_row'].tag, dict(op['clone_row'].attrib))
             for spec in op['cells']:
                 tc = copy.deepcopy(spec['source'])
+                reset_cloned_cell_identity(tc)
                 tc.find(h('cellSpan')).set('rowSpan', '1')
                 tc.find(h('cellSz')).set('height', str(op['height']))
                 sub = tc.find(h('subList'))
@@ -2202,8 +2619,6 @@ def apply_ops(ops, roots, src, records, extra=None):
                             written = write_tokens(target, records[names[idx]], value, fresh=spec['fresh'][idx])
                         if not written:
                             raise ValueError('Inserted row cell could not be written')
-                        if target.find(h('linesegarray')) is not None:
-                            layout_kept = True
                     else:
                         more = copy.deepcopy(cloned[-1] if cloned else spec['source'].find(h('subList'))[-1])
                         if not _write_fresh(more, value):
@@ -2217,6 +2632,9 @@ def apply_ops(ops, roots, src, records, extra=None):
         elif op['op'] == 'insert_row':
             base = op['clone_row']; row = copy.deepcopy(base)
             for tc, spec in zip(row.findall(h('tc')), op['cells']):
+                reset_cloned_cell_identity(tc)
+                if 'height' in op and tc.find(h('cellSz')) is not None:
+                    tc.find(h('cellSz')).set('height', str(op['height']))
                 sub = tc.find(h('subList'))
                 originals = [src[n] for n in spec['names']]
                 cloned = sub.findall(h('p'))
@@ -2225,8 +2643,6 @@ def apply_ops(ops, roots, src, records, extra=None):
                         target = cloned[idx]
                         if not write_tokens(target, records[spec['names'][idx]], value, fresh=False):
                             raise ValueError('Inserted row cell could not be written')
-                        if target.find(h('linesegarray')) is not None:
-                            layout_kept = True
                     else:
                         extra = copy.deepcopy(originals[-1])
                         if not write_tokens(extra, records[spec['names'][-1]], value, fresh=True):
@@ -2236,14 +2652,42 @@ def apply_ops(ops, roots, src, records, extra=None):
                 for target in cloned[len(spec['values']):]:
                     sub.remove(target)
             clones[k] = row
+        if op['op'] == 'insert_row':
+            for tc, spec in zip(clones[k].findall(h('tc')), op['cells']):
+                paragraphs = tc.find(h('subList')).findall(h('p'))
+                pairs = zip(paragraphs, spec['values'], spec['word_paragraphs'], strict=True)
+                for index, (paragraph, value, word_p) in enumerate(pairs):
+                    _remove_cloned_row_controls(paragraph, value)
+                    anchor = spec['names'][index] if index < len(spec['names']) else None
+                    prepare_inserted_cell_paragraph(paragraph, word_p, additions, context=inserted_runs, anchor=anchor)
+                if not spec.get('additions'):
+                    continue
+                # Bind before inserting table paragraphs so indexes refer to
+                # the plain paragraphs, never to the original template cell.
+                for addition in spec['additions']:
+                    target = paragraphs[addition['row_paragraph']]
+                    if addition['op'] == 'objects':
+                        addition['_placed'] = target
+                    elif addition['op'] == 'row_table':
+                        target.addprevious(addition['built'])
+                        stats['tables_inserted'] = stats.get('tables_inserted', 0) + 1
     for op in ops:
-        if op['op'] == 'set':
-            node = src[op['name']]
-            if not write_tokens(node, records[op['name']], op['tokens'], fresh=False):
+        if op['op'] in ('set', 'set_section_head_text'):
+            if op['op'] == 'set':
+                node, record = src[op['name']], records[op['name']]
+            else:
+                node, record = op['node'], op['record']
+            if not write_tokens(node, record, op['tokens'], fresh=False):
                 raise ValueError('Paragraph text could not be written')
             touch(node)
             if node.find(h('linesegarray')) is not None:
                 layout_kept = True
+            stats['text'] += 1
+        elif op['op'] == 'picture_label':
+            label = op['node']
+            label.text = op['tokens']
+            touch(label)
+            layout_kept |= label.getparent().getparent().find(h('linesegarray')) is not None
             stats['text'] += 1
         elif op['op'] == 'para_break_before':
             # Stage F3: a page or column break Word put in front of an anchored paragraph.
@@ -2289,12 +2733,26 @@ def apply_ops(ops, roots, src, records, extra=None):
     merged_tables = {op['table'] for op in ops if op['op'] in ('insert_row', 'delete_row') and op.get('merged')}
     height_delta = {}
     for k, op in enumerate(ops):
-        if op['op'] == 'insert_row':
+        if op['op'] in ('reorder_rows', 'table_regrid') and 'order' in op:
+            moved = sum(i != j for j, i in enumerate(op['order']))
+            stats['rows_reordered'] = stats.get('rows_reordered', 0) + moved
+        if op['op'] == 'reorder_rows':
+            table, order = op['table'], op['order']
+            touch(table)
+            touched_tables[table] = _table_height(table)
+            _permute_rows(table, h('tr'), order)
+        elif op['op'] == 'insert_row':
             table = op['table']
             touched_tables.setdefault(table, _table_height(table))
             if table in merged_tables:
                 height_delta[table] = height_delta.get(table, 0) + (op.get('height') or _row_height(op['clone_row']) or 0)
+            if op.get('cell_styles'):
+                cells = clones[k].findall(h('tc'))
+                for index, ref in op['style_refs'].items():
+                    cells[index].set('borderFillIDRef', ref)
             place(k, op); stats['rows_inserted'] += 1
+            if op.get('custom_minimum'):
+                op['minimum_row'] = clones[k]
             for tc in op.get('grow', ()):
                 span, size = tc.find(h('cellSpan')), tc.find(h('cellSz'))
                 span.set('rowSpan', str(int(span.get('rowSpan')) + 1))
@@ -2310,6 +2768,15 @@ def apply_ops(ops, roots, src, records, extra=None):
         if op['op'] == 'delete_row':
             table = op['table']
             touched_tables.setdefault(table, _table_height(table))
+            if op.get('promote'):
+                target = op['successor']
+                column = lambda cell: int(cell.find(h('cellAddr')).get('colAddr'))
+                for origin in op['promote']:
+                    right = next((c for c in target.findall(h('tc')) if column(c) > column(origin)), None)
+                    if right is None:
+                        target.append(origin)
+                    else:
+                        right.addprevious(origin)
             if table in merged_tables:
                 height_delta[table] = height_delta.get(table, 0) - (op.get('height') or _row_height(op['row']) or 0)
             for tc in op.get('shrink', ()):
@@ -2364,7 +2831,7 @@ def _table_height(table):
 
 # --------------------------------------------------------------------------- conservation gate
 
-def reconvert_package(data):
+def reconvert_package(data, *, legacy_form_pagination=False):
     """Forward-convert output HWPX bytes once; return every part of the DOCX as {name: bytes}.
 
     One conversion serves the content gate and the Stage F gates (formatting,
@@ -2384,7 +2851,7 @@ def reconvert_package(data):
     @guarded_conversion
     def run():
         with ZipFile(io.BytesIO(data)) as archive:
-            engine = Engine(Source(archive), True, True)
+            engine = Engine(Source(archive), True, True, legacy_form_pagination=legacy_form_pagination)
             engine.convert()
             names = set(engine.pkg.trees) | set(engine.pkg.parts)
             return {name: _part_bytes(engine.pkg, name) for name in names}
@@ -2815,12 +3282,19 @@ def prepare_views(baseline_data, main_bytes, expected_parts, relmaps, records, p
         from hwpx_roundtrip import (_recover_unchanged_hyperlink_fields, _split_coalesced_tables,
                                     _remove_terminal_word_paragraph, _restore_phantom_grid,
                                     _recover_checkbox_bookmarks)
+    if __package__:
+        from .hwpx_rt_tables import recover_deleted_column_marks
+    else:
+        from hwpx_rt_tables import recover_deleted_column_marks
+    raw_baseline = parse(baseline_data)
     raw_current = select_alternates(parse(main_bytes))
-    raw_current, _, _ = _recover_unchanged_hyperlink_fields(parse(baseline_data), raw_current, expected_parts)
-    current_norm = normalize(raw_current, relmap=relmaps.get(MAIN, {}))
-    baseline_norm = normalize(parse(baseline_data), relmap=relmaps.get('__baseline__:' + MAIN, {}))
-    current = document_view(current_norm)
-    baseline = document_view(baseline_norm)
+    raw_current, _, _ = _recover_unchanged_hyperlink_fields(raw_baseline, raw_current, expected_parts)
+    recover_deleted_column_marks(raw_baseline, raw_current, records)
+    current_norm = normalize(raw_current, relmap=relmaps.get(MAIN, {}),
+                             hyperlink_fragments=relmaps.get('__hyperlink_fragments__:' + MAIN))
+    baseline_norm = normalize(raw_baseline, relmap=relmaps.get('__baseline__:' + MAIN, {}))
+    current = document_view(current_norm, row_heights=marks.setdefault('row_heights', {}) if marks is not None else None)
+    baseline = document_view(baseline_norm, row_heights=marks.get('row_heights') if marks is not None else None)
     if marks is not None:
         # The views have no run formatting. Keep each current view paragraph's
         # source paragraph in current_norm (same order before the views are
@@ -2829,6 +3303,7 @@ def prepare_views(baseline_data, main_bytes, expected_parts, relmaps, records, p
         cview, cnorm = list(current.iter(w('p'))), list(current_norm.iter(w('p')))
         marks['view_norm'] = {id(v): (v, n) for v, n in zip(cview, cnorm)} if len(cview) == len(cnorm) else {}
         marks['current_norm'] = current_norm
+        marks['inserted_runs'] = inserted_run_context(baseline_norm, current_norm, current)
     unwrap_block_wrappers(baseline)
     unwrap_block_wrappers(current)
     _split_coalesced_tables(baseline, current)
@@ -2839,10 +3314,10 @@ def prepare_views(baseline_data, main_bytes, expected_parts, relmaps, records, p
     if marks is not None:
         if __package__:
             from .hwpx_rt_controls import normalize_checkbox_controls
-            from .hwpx_rt_sections import normalize_breaks, normalize_section_breaks
+            from .hwpx_rt_sections import normalize_breaks, normalize_section_breaks, normalize_split_defaults
         else:
             from hwpx_rt_controls import normalize_checkbox_controls
-            from hwpx_rt_sections import normalize_breaks, normalize_section_breaks
+            from hwpx_rt_sections import normalize_breaks, normalize_section_breaks, normalize_split_defaults
         marks['checkbox'] = normalize_checkbox_controls(baseline, current, raw_current, records)
         marks['raw_current'] = raw_current   # check boxes and bookmarks repaired as in the view
         marks['breaks'] = normalize_breaks(current)
@@ -2850,13 +3325,21 @@ def prepare_views(baseline_data, main_bytes, expected_parts, relmaps, records, p
         # forms) are paired with the edited ones; only new breaks are planned.
         marks['baseline_sections'] = normalize_section_breaks(baseline)
         marks['sections'] = normalize_section_breaks(current)
+        if not marks['baseline_sections'] and len(marks['sections']) <= 1:
+            # Word can spell out the default start of the final section.
+            for view in (baseline, current):
+                sect = view.find(w('body') + '/' + w('sectPr'))
+                if marks['sections']:
+                    normalize_split_defaults(sect)
+                if sect is not None and _explicit_next_page(sect):
+                    sect.remove(sect.find(w('type')))
     return baseline, current, baseline_norm, current_norm
 
 
 if __package__:
-    from .hwpx_rt_formatting import REPORTABLE_TAGS, RUN_SPACING_KIND
+    from .hwpx_rt_formatting import REPORTABLE_TAGS, RUN_SPACING_KIND, word_font_identity
 else:
-    from hwpx_rt_formatting import REPORTABLE_TAGS, RUN_SPACING_KIND
+    from hwpx_rt_formatting import REPORTABLE_TAGS, RUN_SPACING_KIND, word_font_identity
 
 # Word property tag -> reported kind (Stage F1: REPORTABLE_TAGS). Run-level
 # w:spacing@w:val is read under the pseudo tag 'char_spacing'.
@@ -3124,7 +3607,10 @@ def user_formatting_kinds(baseline_norm, current_norm, names, baseline_styles, c
                 for key in set(a) | set(b):
                     if fit and key[0] in _FIT_MANAGED:
                         continue
-                    if key[0] in FORMAT_KINDS and a.get(key) != b.get(key):
+                    old_value, new_value = a.get(key), b.get(key)
+                    if key[0] == 'rFonts':
+                        old_value, new_value = word_font_identity(old_value), word_font_identity(new_value)
+                    if key[0] in FORMAT_KINDS and old_value != new_value:
                         kinds.add(FORMAT_KINDS[key[0]])
     return sorted(kinds)
 
@@ -3196,6 +3682,20 @@ def _typed_text_changes(bp, cp, bsheet, csheet):
     _, bchars = _effective(bp, bsheet)
     _, cchars = _effective(cp, csheet)
     btext = ''.join(c for c, _ in bchars); ctext = ''.join(c for c, _ in cchars)
+    if not bchars:
+        # A blank cell has no neighbouring character. The converter stores
+        # the original typing style on the paragraph mark.
+        mark = ET.Element(w('p'))
+        props = bp.find(w('pPr'))
+        if props is not None:
+            mark.append(copy.deepcopy(props))
+        run = ET.SubElement(mark, w('r'))
+        rpr = bp.find(w('pPr') + '/' + w('rPr'))
+        if rpr is not None:
+            run.append(copy.deepcopy(rpr))
+        ET.SubElement(run, w('t')).text = ' '
+        _, reference = _effective(mark, bsheet)
+        return _typed_spans(cchars, lambda k: reference[0][1])
     refs = {}
     for tag, i1, i2, j1, j2 in SequenceMatcher(None, btext, ctext, autojunk=False).get_opcodes():
         if tag not in ('insert', 'replace'):
@@ -3255,13 +3755,15 @@ def formatting_edits(baseline_norm, current_norm, names, baseline_styles, curren
     for name, p in (pairs or {}).items():
         if name in names and not after.get(name):
             after[name] = [p]
-    sheets = (_Sheet(baseline_styles), _Sheet(current_styles))
+    resolved = baseline_styles is not None and current_styles is not None
+    sheets = (_Sheet(baseline_styles if resolved else None),
+              _Sheet(current_styles if resolved else None))
     out = {}
     for key, (k, clone, cp) in sorted((inserts or {}).items()):
         if len(before.get(clone, [])) != 1:
             continue
         bp = before[clone][0]
-        delta = detect_formatting_deltas(bp, cp, baseline_styles=baseline_styles, current_styles=current_styles)
+        delta = detect_formatting_deltas(bp, cp, baseline_styles=baseline_styles, current_styles=current_styles, _sheets=sheets)
         # The text is all new: only the paragraph format and typed runs count.
         spans = _inserted_changes(bp, cp, *sheets)
         delta['runs'] = spans
@@ -3275,7 +3777,7 @@ def formatting_edits(baseline_norm, current_norm, names, baseline_styles, curren
         if len(before.get(name, [])) != 1 or len(after.get(name, [])) != 1:
             continue
         delta = detect_formatting_deltas(before[name][0], after[name][0],
-                                         baseline_styles=baseline_styles, current_styles=current_styles)
+                                         baseline_styles=baseline_styles, current_styles=current_styles, _sheets=sheets)
         if delta['text_changed'] and name in (pairs or {}) and after[name][0] is pairs[name]:
             # Bookmark dropped: the paragraph was typed over, so all its text is typed
             # text. Characters that happen to match the old text say nothing of the
@@ -3309,6 +3811,102 @@ _IGNORABLE_RELS = {'customXml', 'settings', 'webSettings', 'fontTable', 'theme',
                    'stylesWithEffects', 'styles', 'numbering'}
 
 
+_WP = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+_PIC = '{http://schemas.openxmlformats.org/drawingml/2006/picture}'
+
+
+def _picture_axis(anchor, axis):
+    """Compare positions at the HWPX unit boundary, including negative offsets."""
+    if anchor.get('simplePos') in ('1', 'true', 'on'):
+        return None  # the template always writes separate axis coordinates
+    positions = anchor.findall(_WP + 'position' + axis)
+    if len(positions) != 1 or len(positions[0]) != 1:
+        return None
+    position = positions[0]
+    mode = position[0]
+    value = (mode.text or '').strip()
+    if mode.tag == _WP + 'posOffset':
+        try:
+            emu = int(value)
+        except ValueError:
+            return None
+        value = ((abs(emu) + 63) // 127) * (-1 if emu < 0 else 1)
+    elif mode.tag == _WP + 'align':
+        if value == ('left' if axis == 'H' else 'top'):
+            value = 0
+    else:
+        return None
+    return position.get('relativeFrom'), value
+
+
+def _picture_crop(fill):
+    """Resolve omitted edges, thousandths of a percent and percent strings."""
+    rects = fill.findall(f'{{{DML}}}srcRect') if fill is not None else []
+    if not rects:
+        return (0, 0, 0, 0)
+    if __package__:
+        from .hwpx_rt_objects import crop_edges
+    else:
+        from hwpx_rt_objects import crop_edges
+    return crop_edges(rects[0]) if len(rects) == 1 else None
+
+
+def _picture_orientation(pic):
+    return image_orientation(pic.find(f'{_PIC}spPr/{{{DML}}}xfrm'))
+
+
+def _orientation_issue(item, old, new):
+    attributes = [key for key, a, b in zip(('rot', 'flipH', 'flipV'), old, new) if a != b]
+    if attributes:
+        reason = 'PICTURE_TRANSFORM_NOT_APPLIED'
+        yield dict(item, reason=reason, attributes=attributes, guidance=GUIDANCE[reason])
+
+
+def _picture_positions(root):
+    """Group floating pictures by the relationship IDs normalized by compare()."""
+    positions = {}
+    path = f'{{{DML}}}graphic/{{{DML}}}graphicData/{_PIC}pic/{_PIC}blipFill/{{{DML}}}blip'
+    for anchor in root.iter(_WP + 'anchor'):
+        blip = anchor.find(path)
+        if blip is None:
+            continue
+        rid = blip.get('{%s}embed' % REL)
+        if rid:
+            positions.setdefault(rid, []).append((_picture_axis(anchor, 'H'), _picture_axis(anchor, 'V'),
+                                                  _picture_crop(blip.getparent()), _picture_orientation(blip.getparent().getparent())))
+    return positions
+
+
+def _picture_position_issues(baseline, current):
+    before = _picture_positions(baseline)
+    if not before:
+        return
+    after = _picture_positions(current)
+    for rid, original in before.items():
+        edited = after.get(rid, [])
+        if len(edited) < len(original):
+            continue  # object removal is handled by the planner
+        if len(edited) > len(original):
+            # Insertions may reuse the same image. All prior positions must
+            # still occur in order, even when they share a relationship.
+            remaining = iter(edited)
+            if all(pos in remaining for pos in original):
+                continue
+        for index, (old, new) in enumerate(zip(original, edited), 1):
+            axes = [axis for axis, a, b in zip('HV', old, new) if a != b]
+            if axes:
+                yield {'reason': 'PICTURE_POSITION_NOT_APPLIED', 'kind': 'picture',
+                       'where': f'Picture {rid}, occurrence {index}', 'locator': ['picture', rid, index],
+                       'excerpt': '', 'detail': 'Changed picture position: ' + ', '.join(axes),
+                       'guidance': GUIDANCE['PICTURE_POSITION_NOT_APPLIED']}
+            yield from _orientation_issue({'kind': 'picture', 'where': f'Picture {rid}, occurrence {index}',
+                                           'locator': ['picture', rid, index], 'excerpt': ''}, old[3], new[3])
+            if old[2] != new[2]:
+                yield {'reason': 'PICTURE_CROP_NOT_APPLIED', 'kind': 'picture',
+                       'where': f'Picture {rid}, occurrence {index}', 'locator': ['picture', rid, index],
+                       'excerpt': '', 'guidance': GUIDANCE['PICTURE_CROP_NOT_APPLIED']}
+
+
 def _document_rels(parts, parse):
     """{id: (type leaf, target, mode)} of word/document.xml; internal targets as part names."""
     import posixpath
@@ -3324,7 +3922,284 @@ def _document_rels(parts, parse):
     return out
 
 
-def _object_resolvers(planner, docx, relmap, main_bytes, parse):
+def _picture_extent(node):
+    if node is None:
+        return None
+    try:
+        return tuple(int(node.get(axis, '')) for axis in ('cx', 'cy'))
+    except ValueError:
+        return None
+
+
+def _same_picture_extent(a, b):
+    if a is None or b is None:
+        return a == b
+    return all(abs(x - y) <= 1 or (x + 63) // 127 == (y + 63) // 127 for x, y in zip(a, b))
+
+
+def _inline_pictures(root, parts, parse, added=()):
+    """Read blips against their own package, before relationship IDs are remapped."""
+    import hashlib
+    rels = _document_rels(parts, parse)
+    digests = {}
+    cells = {}
+    for table_index, table in enumerate(root.iter(w('tbl')), 1):
+        for row_index, row in enumerate(table.findall(w('tr')), 1):
+            for cell_index, cell in enumerate(row.findall(w('tc')), 1):
+                cells[cell] = f'Table {table_index}, row {row_index}, cell {cell_index}'
+    counts = {}
+    for frame in root.iter(_WP + 'inline'):
+        if frame.getparent() in added:
+            continue
+        pic = frame.find(f'{{{DML}}}graphic/{{{DML}}}graphicData/{_PIC}pic')
+        if pic is None:
+            continue
+        blip = pic.find(f'{_PIC}blipFill/{{{DML}}}blip')
+        rid = blip.get('{%s}embed' % REL) if blip is not None else None
+        rel = rels.get(rid)
+        digest = None
+        if rel and rel[0] == 'image' and rel[2] == 'Internal':
+            target = rel[1]
+            if target not in digests:
+                data = parts.get(target)
+                digests[target] = hashlib.sha256(data).digest() if data is not None else None
+            digest = digests[target]
+        cell = next(frame.iterancestors(w('tc')), None)
+        where = cells.get(cell, 'Body')
+        counts[where] = counts.get(where, 0) + 1
+        outer = _picture_extent(frame.find(_WP + 'extent'))
+        inner = pic.find(f'{_PIC}spPr/{{{DML}}}xfrm/{{{DML}}}ext')
+        yield (f'{where}, picture {counts[where]}', digest, outer,
+               _picture_extent(inner) if inner is not None else outer, _picture_crop(pic.find(_PIC + 'blipFill')),
+               _picture_orientation(pic))
+
+
+def _plan_picture_label(roots, baseline, current, original, edited, expected_parts, docx, parse):
+    """Identify one text-only edit after the template's sole inline cell image."""
+    pics = [pic for root in roots.values() for pic in root.iter(h('pic'))]
+    if len(pics) != 1:
+        return None
+    pos = pics[0].find(h('pos'))
+    if pos is None or pos.get('treatAsChar') != '1':
+        return None
+    run = pics[0].getparent()
+    p = run.getparent()
+    if (run.tag != h('run') or len(run) != 1 or p.tag != h('p')
+            or [x.tag for x in p] not in ([h('run'), h('run')], [h('run'), h('run'), h('linesegarray')])
+            or p[0] is not run or len(p[1]) != 1 or p[1][0].tag != h('t') or len(p[1][0])):
+        return None
+    sub = p.getparent()
+    if (sub.tag != h('subList') or len(sub) != 1 or sub.getparent().tag != h('tc')
+            or len(list(sub.getparent().iter(h('p')))) != 1):
+        return None
+    label = p[1][0]
+
+    def read_label(root, parts):
+        drawings = list(root.iter(w('drawing')))
+        if len(drawings) != 1 or drawings[0].find(_WP + 'inline') is None or 'word/styles.xml' not in parts:
+            return None
+        run = drawings[0].getparent()
+        para = run.getparent()
+        if (run.tag != w('r') or para is None or para.tag != w('p') or para.getparent().tag != w('tc')
+                or len(list(para.getparent().iter(w('p')))) != 1):
+            return None
+        runs = list(para)
+        if runs[0].tag == w('pPr'):
+            runs.pop(0)
+        if len(runs) < 2 or runs[0] is not run:
+            return None
+        # Word splits a typed digit into its own run and adds noProof on the image.
+        for i, r in enumerate(runs):
+            kind = w('t') if i else w('drawing')
+            if r.tag != w('r') or [n.tag for n in r] not in ([kind], [w('rPr'), kind]):
+                return None
+            if i and len(r[-1]):
+                return None
+            if len(r) == 2 and any(n.tag != (w('rStyle') if i else w('noProof')) for n in r[0]):
+                return None
+        sheet = StyleSheet(parse(parts['word/styles.xml']))
+        props, style = _effective_paragraph(para, sheet)
+        chars = _effective_runs(para, sheet, style)
+        if not chars or any(v != chars[0][1] for _, v in chars):
+            return None
+        return ''.join(ch for ch, _ in chars), props, chars[0][1]
+
+    old = read_label(original, expected_parts)
+    new = read_label(edited, docx)
+    if not old or not new or old[0] != label.text or old[1:] != new[1:]:
+        return None
+    value = new[0]
+    if value == label.text or not value.strip() or any(c in value for c in ('\r', '\n', '\t', PH_TAB, PH_BR)):
+        return None
+    before = list(_inline_pictures(original, expected_parts, parse))
+    if len(before) != 1 or not before[0][1] or before != list(_inline_pictures(edited, docx, parse)):
+        return None
+    # Match the complete comparison view, including table geometry, bookmarks
+    # and the drawing. Only the label in this disposable projection can differ.
+    projected = copy.deepcopy(baseline)
+    drawing = projected.find('.//' + w('drawing'))
+    if drawing is None:
+        return None
+    texts = list(drawing.getparent().getparent().iter(w('t')))
+    if len(texts) != 1 or texts[0].text != label.text:
+        return None
+    texts[0].text = value
+    if semantic(projected) != semantic(current):
+        return None
+    return projected, {'op': 'picture_label', 'node': label, 'tokens': value}
+
+
+def _inline_picture_issues(baseline, planner, expected_parts, parse):
+    # Remove only insertions proven by the planner before pairing existing
+    # pictures in document order. Added pictures also have their own gate.
+    if planner.raw_root is None or baseline.find('.//' + _WP + 'inline') is None:
+        return
+    added = {drawing for op in planner.ops for drawing in op.get('added_drawings', ())}
+    before = list(_inline_pictures(baseline, expected_parts, parse))
+    after = list(_inline_pictures(planner.raw_root, planner.docx, parse, added))
+    if len(before) != len(after):
+        return
+    for index, (old, new) in enumerate(zip(before, after), 1):
+        # A separate locator prevents an image issue from excusing lost cell text.
+        item = {'kind': 'picture', 'where': new[0], 'locator': ['inline_picture', index], 'excerpt': ''}
+        if old[1] != new[1]:
+            reason = 'PICTURE_CONTENT_NOT_APPLIED'
+            yield dict(item, reason=reason, guidance=GUIDANCE[reason])
+        yield from _orientation_issue(item, old[5], new[5])
+        if old[4] != new[4]:
+            reason = 'PICTURE_CROP_NOT_APPLIED'
+            yield dict(item, reason=reason, guidance=GUIDANCE[reason])
+        sizes = {key: {'before': a, 'edited': b}
+                 for key, a, b in zip(('extent_emu', 'transform_extent_emu'), old[2:4], new[2:4])
+                 if not _same_picture_extent(a, b)}
+        if sizes:
+            reason = 'PICTURE_SIZE_NOT_APPLIED'
+            yield dict(item, reason=reason, guidance=GUIDANCE[reason], sizes=sizes)
+
+
+def _editable_pictures(root, parts, parse):
+    """Read standalone pictures against their own relationships, in document order."""
+    import hashlib
+    rels = _document_rels(parts, parse)
+    digests = {}
+    body = root.find(w('body'))
+    cells = {c: (i, j, k) for i, t in enumerate(body.iter(w('tbl')))
+             for j, row in enumerate(t.findall(w('tr'))) for k, c in enumerate(row.findall(w('tc')))}
+    result = []
+    for i, para in enumerate(body.iter(w('p'))):
+        offset = occurrence = 0
+        for node in para.iter():
+            if node.tag == w('t'):
+                offset += len(node.text or '')
+            elif node.tag == w('drawing'):
+                frame = next(iter(node), None)
+                if len(node) != 1 or frame.tag not in (_WP + 'inline', _WP + 'anchor'):
+                    return None
+                pic = frame.find(f'{{{DML}}}graphic/{{{DML}}}graphicData/{_PIC}pic')
+                if pic is None:
+                    continue
+                fill = pic.find(_PIC + 'blipFill')
+                blip = pic.find(f'{_PIC}blipFill/{{{DML}}}blip')
+                if (blip is None or len(list(node.iter('{%s}blip' % DML))) != 1
+                        or blip.get('{%s}link' % REL) or len(pic.findall(_PIC + 'blipFill')) != 1
+                        or len(pic.findall(f'{_PIC}spPr/{{{DML}}}xfrm')) != 1):
+                    return None
+                rel = rels.get(blip.get('{%s}embed' % REL))
+                if not rel or rel[0] != 'image' or rel[2] != 'Internal' or rel[1] not in parts:
+                    return None
+                if rel[1] not in digests:
+                    digests[rel[1]] = hashlib.sha256(parts[rel[1]]).digest()
+                parent = next(para.iterancestors(w('tc')), None)
+                where = cells.get(parent), i, offset, occurrence, frame.tag
+                extent = _picture_extent(frame.find(_WP + 'extent'))
+                inner = pic.find(f'{_PIC}spPr/{{{DML}}}xfrm/{{{DML}}}ext')
+                position = tuple(_picture_axis(frame, axis) for axis in 'HV') if frame.tag == _WP + 'anchor' else ()
+                identity = (where, digests[rel[1]], extent, _picture_extent(inner) if inner is not None else extent, position)
+                result.append((identity, _picture_crop(fill), _picture_orientation(pic)))
+                occurrence += 1
+    return result
+
+
+def _edited_picture(pic, extent, old, new):
+    """Produce a detached candidate; never change the template's image bytes."""
+    if __package__:
+        from .hwpx_rt_objects import apply_picture_crop
+    else:
+        from hwpx_rt_objects import apply_picture_crop
+    candidate = copy.deepcopy(pic)
+    crop, orientation = new
+    if old[1] != orientation:
+        angle, horizontal, vertical = orientation
+        rotation, flip = candidate.find(h('rotationInfo')), candidate.find(h('flip'))
+        if (not isinstance(angle, int) or angle % 60000 or not isinstance(horizontal, bool)
+                or not isinstance(vertical, bool) or rotation is None or flip is None):
+            return None
+        if __package__:
+            from .picture_matrix import source_extent, set_geometry
+        else:
+            from picture_matrix import source_extent, set_geometry
+        size = source_extent(candidate)
+        pos = candidate.find(h('pos'))
+        if pos is None:
+            return None
+        if pos.get('treatAsChar') == '1':
+            if not size:
+                return None
+            set_geometry(candidate, size, angle // 60000, horizontal, vertical)
+        elif size and any(old[1]):
+            # A native floating transform also depends on the anchor's
+            # rendered-box coordinates. Template edits cannot move the anchor.
+            return None
+        rotation.set('angle', str(angle // 60000))
+        flip.set('horizontal', str(int(horizontal)))
+        flip.set('vertical', str(int(vertical)))
+    if old[0] != crop:
+        if not extent:
+            return None
+        width, height = (round(v / 127) for v in extent)
+        try:
+            crop = apply_picture_crop(candidate, crop, width, height)
+        except ValueError:
+            return None
+    return candidate, crop
+
+
+def _plan_picture_edits(roots, planner, expected_parts, parse, issues):
+    """Require the entire old-to-new picture mapping to be unambiguous."""
+    if (not issues or not planner.docx or any(op['op'] != 'set' for op in planner.ops)
+            or any(i['reason'] not in ('PICTURE_CROP_NOT_APPLIED', 'PICTURE_TRANSFORM_NOT_APPLIED') for i in issues)):
+        return None
+    original = parse(expected_parts[MAIN])
+    before = _editable_pictures(original, expected_parts, parse)
+    current = _editable_pictures(planner.raw_root, planner.docx, parse)
+    sources = [pic for root in roots.values() for pic in root.iter(h('pic'))]
+    names = [p.get('name') for p in original.iter(_PIC + 'cNvPr')]
+    if not before or not current or len(sources) != len(names) or len(sources) != len(before) or len(before) != len(current):
+        return None
+    if __package__:
+        from .hwpx_rt_objects import crop_rounding
+    else:
+        from hwpx_rt_objects import crop_rounding
+    edits, rounded = [], []
+    for i, (pic, old, new) in enumerate(zip(sources, before, current)):
+        image = pic.find('{*}img')
+        if (old[0] != new[0] or image is None or not names[i] or image.get('binaryItemIDRef') != names[i]
+                or pic.get('groupLevel', '0') != '0'):
+            return None
+        if old == new:
+            continue
+        result = _edited_picture(pic, old[0][2], old[1:], new[1:])
+        if not result:
+            return None
+        candidate, crop = result
+        edits.append((pic, candidate))
+        if crop != new[1]:
+            rounded.append(crop_rounding(i + 1, new[1], crop))
+        current[i] = new[0], crop, new[2]
+    return (edits, current, rounded) if edits else None
+
+
+def _object_resolvers(planner, docx, relmap, main_bytes, parse, *, hyperlink_fragments=None):
     """Give the planner what it needs to place new pictures, links and tables."""
     rels = _document_rels(docx, parse)
 
@@ -3338,7 +4213,10 @@ def _object_resolvers(planner, docx, relmap, main_bytes, parse):
     def link_url(rid):
         ident = raw(rid)
         rel = rels.get(ident) if ident else None
-        return rel[1] if rel and rel[0] == 'hyperlink' and rel[2] == 'External' else None
+        if not rel or rel[0] != 'hyperlink' or rel[2] != 'External':
+            return None
+        fragment = (hyperlink_fragments or {}).get(ident)
+        return rel[1] + '#' + fragment if fragment is not None else rel[1]
 
     def media_target(drawing):
         blips = list(drawing.iter('{%s}blip' % DML))
@@ -3364,7 +4242,7 @@ def _object_resolvers(planner, docx, relmap, main_bytes, parse):
                 return found
         return c.node
     planner.link_url, planner.media_target, planner.raw_table = link_url, media_target, raw_table
-    planner.docx, planner.raw_root, planner.raw_rel = docx, raw_root, raw   # Stage F4
+    planner.docx, planner.raw_root = docx, raw_root   # Stage F4
 
 
 def _rich_rel_leaves(ops):
@@ -3430,7 +4308,7 @@ def _prebuild_tables(planner, additions, docx):
         from hwpx_rt_apply import build_table
     failed = []
     for op in planner.ops:
-        if op['op'] != 'insert_table':
+        if op['op'] not in ('insert_table', 'row_table'):
             continue
         try:
             op['built'] = build_table(additions, op['table'], docx, op['neighbour'], op['in_cell'])
@@ -3442,6 +4320,8 @@ def _prebuild_tables(planner, additions, docx):
 
 def _op_node(op, ops, src):
     """The template paragraph an object op writes into: the placed clone of an added paragraph, or its anchor's."""
+    if 'row_paragraph' in op:
+        return op.get('_placed')
     if '_insert' in op:
         placed = ops[op['_insert']].get('_placed')
         return placed if placed is not None and placed.getparent() is not None else None
@@ -3553,16 +4433,54 @@ def _xml(data):
     return ET.fromstring(data, ET.XMLParser(resolve_entities=False, no_network=True, huge_tree=True))
 
 
-def _comment_done(docx):
-    """{w14:paraId of a comment's last paragraph: done} from commentsExtended.xml."""
+def _comment_flags(docx):
+    """Index Word-only memo metadata by the comment's last paragraph ID."""
     out = {}
     if 'word/commentsExtended.xml' in docx:
         for ex in _xml(docx['word/commentsExtended.xml']).iter('{%s}commentEx' % W15):
-            out[ex.get('{%s}paraId' % W15)] = ex.get('{%s}done' % W15) in ('1', 'true')
+            pid = ex.get('{%s}paraId' % W15, '').upper()
+            if pid:
+                out[pid] = {'done': ex.get('{%s}done' % W15) in ('1', 'true', 'on'),
+                            'reply': bool(ex.get('{%s}paraIdParent' % W15))}
     return out
 
 
-def _rich_items(p, docx, raw_rel):
+def _chart_targets(parts, parse):
+    """Resolve internal chart references in the ID space of their own document."""
+    if __package__:
+        from .roundtrip_opc import _target
+    else:
+        from roundtrip_opc import _target
+    name = 'word/_rels/document.xml.rels'
+    if name not in parts:
+        return {}
+    return {rel.get('Id'): _target(MAIN, rel.get('Target')) for rel in parse(parts[name])
+            if rel.get('Type') == REL + '/chart' and rel.get('TargetMode', 'Internal') == 'Internal'}
+
+
+def _chart_reference_issues(baseline, planner, expected_parts, parse):
+    tag = '{%s}chart' % CHART_NS
+    if planner.raw_root is None or baseline.find('.//' + tag) is None:
+        return
+    # Planned insertions can precede existing charts or reuse their part.
+    # Skip those exact XML nodes only, never all references to a target.
+    added = {i['chart_node'] for op in planner.ops if op['op'] == 'rich'
+             for i in op['items'] if i['kind'] == 'chart'}
+    before = list(baseline.iter(tag))
+    after = [c for c in planner.raw_root.iter(tag) if c not in added]
+    if len(before) != len(after):
+        return  # structural changes have their own planner diagnostics
+    original = _chart_targets(expected_parts, parse)
+    edited = _chart_targets(planner.docx, parse)
+    rid = '{%s}id' % REL
+    for index, (a, b) in enumerate(zip(before, after), 1):
+        if original.get(a.get(rid)) != edited.get(b.get(rid)):
+            reason = 'CHART_REFERENCE_NOT_APPLIED'
+            yield {'reason': reason, 'kind': 'object', 'where': f'Chart {index}',
+                   'locator': ['chart', index], 'excerpt': '', 'guidance': GUIDANCE[reason]}
+
+
+def _rich_items(p, docx):
     """Notes, memos, charts and text boxes of a saved Word paragraph, with what their builders need.
 
     Note and memo offsets count w:t characters and tabs/breaks as 1 (the
@@ -3583,17 +4501,17 @@ def _rich_items(p, docx, raw_rel):
     if ranges:
         if 'word/comments.xml' not in docx:
             return None
-        comments = _xml(docx['word/comments.xml']); done = _comment_done(docx)
+        comments = _xml(docx['word/comments.xml']); flags = _comment_flags(docx)
         for ident, (start, end) in ranges.items():
             el = next((x for x in comments.findall(w('comment')) if x.get(w('id')) == ident), None)
             if start is None or end is None or el is None:
                 return None
             paras = el.findall(w('p'))
-            pid = paras[-1].get('{%s}paraId' % W14) if paras else None
+            pid = paras[-1].get('{%s}paraId' % W14, '').upper() if paras else None
             items.append({'kind': 'memo', 'start': start, 'end': end, 'element': el, 'id': ident,
                           'author': el.get(w('author')) or '', 'date': el.get(w('date')) or '',
-                          'done': bool(done.get(pid))})
-    rels = _document_rels(docx, _xml)
+                          **flags.get(pid, {'done': False, 'reply': False})})
+    targets = _chart_targets(docx, _xml)
     pos = [0]
 
     def walk(node):
@@ -3606,11 +4524,11 @@ def _rich_items(p, docx, raw_rel):
                 holder = next((x for x in ch if isinstance(x.tag, str)), None)
                 chart = next(ch.iter('{%s}chart' % CHART_NS), None)
                 if chart is not None:
-                    ident = raw_rel(chart.get('{%s}id' % REL)) if raw_rel else None
-                    rel = rels.get(ident) if ident else None
-                    if not rel or rel[0] != 'chart' or rel[2] != 'Internal' or rel[1] not in docx:
+                    part = targets.get(chart.get('{%s}id' % REL))
+                    if not part or part not in docx:
                         items.append({'kind': 'unresolved'}); continue
-                    items.append({'kind': 'chart', 'offset': pos[0], 'holder': holder, 'part': rel[1]})
+                    items.append({'kind': 'chart', 'offset': pos[0], 'holder': holder, 'part': part,
+                                  'chart_node': chart})
                 elif next(ch.iter('{%s}txbx' % WPS_NS), None) is not None:
                     if holder is None or _local(holder.tag) != 'inline':
                         # The forward converter writes a floating shape as a paragraph of its own,
@@ -3700,29 +4618,62 @@ def _apply_rich(ops, src, additions, docx, touched):
     return failed, chars
 
 
-def _note_texts(data, tag):
-    """Texts of the real notes (or comments) of a part, in order; separators are skipped."""
+def _overlapping_comments(root):
+    active = set()
+    for marker in root.iter(w('commentRangeStart'), w('commentRangeEnd')):
+        ident = marker.get(w('id'))
+        if marker.tag == w('commentRangeStart'):
+            if active:
+                return True
+            active.add(ident)
+        else:
+            active.discard(ident)
+    return False
+
+
+def _note_texts(data, tag, document, *, list_order=False):
+    """Join a story's references to normal note bodies, preserving whitespace."""
     if data is None:
-        return []
-    out = []
+        return None
+    notes = {}
+    controls = {w('tab'): '\t', w('br'): '\n', w('cr'): '\n', w('noBreakHyphen'): '‑', w('softHyphen'): '\u00ad'}
     for note in _xml(data).findall(w(tag)):
         if note.get(w('type')) not in (None, 'normal'):
             continue
-        out.append(''.join(''.join(t.text or '' for t in note.iter(w('t'))).split()))
-    return out
+        ident = note.get(w('id'))
+        if not ident or ident in notes:
+            return None
+        paragraphs = []
+        for child in note.iter(w('p'), w('t'), *controls):
+            if child.tag == w('p') or not paragraphs:
+                paragraphs.append([])
+            if child.tag != w('p'):
+                paragraphs[-1].append(controls.get(child.tag, child.text or ''))
+        notes[ident] = tuple(''.join(p) for p in paragraphs)
+    ids = [ref.get(w('id')) for ref in document.iter(w(tag + 'Reference'))]
+    if len(ids) != len(notes) or set(ids) != notes.keys():
+        return None
+    return list(notes.values()) if list_order else [notes[ident] for ident in ids]
 
 
-def _rich_gate(ops, out_parts, docx):
+def _rich_gate(ops, out_parts, docx, raw_root):
     """Stage F4: note and memo bodies and chart series read back from the re-converted output."""
     applied = [i for op in ops if op['op'] == 'rich' and op.get('applied') for i in op['items']]
     if not applied:
         return []
     found = []
+    output = _xml(out_parts[MAIN])
     for kind, tag, part in (('footnote', 'footnote', 'word/footnotes.xml'), ('endnote', 'endnote', 'word/endnotes.xml'),
                             ('memo', 'comment', 'word/comments.xml')):
         if any(i['kind'] == kind for i in applied):
-            expected, actual = _note_texts(docx.get(part), tag), _note_texts(out_parts.get(part), tag)
-            if expected != actual:
+            # Nested ranges can close in reverse order. Retain the existing
+            # list-order check for those ambiguous memo placements.
+            nested = tag == 'comment' and (_overlapping_comments(raw_root) or _overlapping_comments(output))
+            expected = _note_texts(docx.get(part), tag, raw_root, list_order=nested)
+            actual = _note_texts(out_parts.get(part), tag, output, list_order=nested)
+            if expected is None or actual is None:
+                found.append(('NOTE_NOT_CONSERVED', '%s: missing, duplicate or unreferenced note' % kind))
+            elif expected != actual:
                 found.append(('NOTE_NOT_CONSERVED', '%s: expected %r, got %r' % (kind, expected[:3], actual[:3])))
     charts = [i for i in applied if i['kind'] == 'chart']
     if charts:
@@ -3730,15 +4681,58 @@ def _rich_gate(ops, out_parts, docx):
             from .hwpx_rt_charts import chart_gate
         else:
             from hwpx_rt_charts import chart_gate
-        outs = sorted(n for n in out_parts if n.startswith('word/charts/chart') and n.endswith('.xml'))
-        if len(outs) < len(charts):
-            found.append(('CHART_NOT_CONSERVED', 'output has %d chart parts, %d planned' % (len(outs), len(charts))))
+        # Part names have no document order. Pair each applied insertion with
+        # the corresponding drawing after re-opening, including older charts
+        # when counting positions. Failed insertions occupy no output slot.
+        tag = '{%s}chart' % CHART_NS
+        failed = {i['chart_node'] for op in ops if op['op'] == 'rich' and not op.get('applied')
+                  for i in op['items'] if i['kind'] == 'chart'}
+        positions = {node: n for n, node in enumerate(c for c in raw_root.iter(tag) if c not in failed)}
+        outs = list(output.iter(tag))
+        targets = _chart_targets(out_parts, _xml)
+        if len(outs) != len(positions):
+            found.append(('CHART_NOT_CONSERVED', 'output has %d chart references, expected %d' % (len(outs), len(positions))))
         else:
-            for item, name in zip(charts, outs):
+            for item in charts:
+                index = positions.get(item['chart_node'])
+                name = targets.get(outs[index].get('{%s}id' % REL)) if index is not None else None
+                if not name or name not in out_parts:
+                    found.append(('CHART_NOT_CONSERVED', 'missing output chart reference'))
+                    continue
                 for issue in chart_gate(docx[item['part']], out_parts[name]):
                     found.append(('CHART_NOT_CONSERVED', str(issue)[:200]))
     return [{'reason': reason, 'kind': 'object', 'where': 'document', 'locator': ['document'], 'excerpt': '',
              'detail': detail[:300], 'guidance': GUIDANCE.get(reason, GUIDANCE['DEFAULT'])} for reason, detail in found]
+
+
+def _only_note_additions(part, items, expected_parts, docx, parse):
+    """A shared note part may change solely by the planned new entries."""
+    if part not in expected_parts or part not in docx:
+        return False
+    tag = part.removeprefix('word/').removesuffix('s.xml')
+    kind = 'memo' if tag == 'comment' else tag
+    added = [item['id'] for item in items if item['kind'] == kind]
+    pending = set(added)
+    if not added or len(pending) != len(added) or not all(pending):
+        return False
+    # A changed relationship must not be hidden by a same-named part.
+    for parts in (expected_parts, docx):
+        targets = [(target, mode) for leaf, target, mode in _document_rels(parts, parse).values()
+                   if leaf == tag + 's']
+        if targets != [(part, 'Internal')]:
+            return False
+    original, edited = parse(expected_parts[part]), parse(docx[part])
+    if any(node.get(w('id')) in pending for node in original):
+        return False
+    for node in edited.findall(w(tag)):
+        ident = node.get(w('id'))
+        if ident in pending:
+            if node.get(w('type')) not in (None, 'normal') or (node.tail or '').strip():
+                return False
+            pending.remove(ident)
+            edited.remove(node)
+    # Keep all original entries, separators, attributes, styles and text.
+    return not pending and semantic(original) == semantic(edited)
 
 
 def _explain_rich_issues(package_issues, ops, expected_parts, docx, parse):
@@ -3755,6 +4749,10 @@ def _explain_rich_issues(package_issues, ops, expected_parts, docx, parse):
     if any(i['kind'] == 'memo' for i in items):
         like.append({'op': 'memo'})
     kept = explain_note_parts(package_issues, like)
+    note_parts = set(_NOTE_PARTS.values()) | {'word/comments.xml'}
+    kept = [issue for issue in kept if not (
+        issue.get('reason') == 'UNREPRESENTED_PART_CHANGE' and issue.get('part') in note_parts
+        and _only_note_additions(issue['part'], items, expected_parts, docx, parse))]
     charts = {i['part'] for i in items if i['kind'] == 'chart'}
     owned = set(charts)
     for part in charts:
@@ -3764,6 +4762,9 @@ def _explain_rich_issues(package_issues, ops, expected_parts, docx, parse):
             for x in _xml(docx[rels]):
                 if x.get('TargetMode', 'Internal') == 'Internal':
                     owned.add(posixpath.normpath(posixpath.join(folder, x.get('Target', ''))))
+    # Adding another reference cannot explain edits to an existing chart
+    # or its existing dependencies. Only added parts belong to the insertion.
+    owned.difference_update(expected_parts)
     kept = [i for i in kept if (i.get('part') or '') not in owned and not (
         i.get('reason') == 'OBJECT_ADDED_NOT_APPLIED' and i.get('target') in charts)]
     leaves = {'comments', 'commentsExtended', 'commentsIds', 'commentsExtensible', 'people', 'footnotes',
@@ -3874,6 +4875,58 @@ def _story_gate(story, out_parts, docx):
     return out
 
 
+def _explicit_next_page(sect):
+    types = sect.findall(w('type'))
+    return (len(types) == 1 and types[0].attrib == {w('val'): 'nextPage'}
+            and not len(types[0]) and not (types[0].text or '').strip())
+
+
+def _check_title_page(planner, original, current, index):
+    # Planning story text or references cannot apply the Different First Page switch.
+    def enabled(section):
+        title = section.find(w('titlePg'))
+        return title is not None and title.get(w('val'), '1') not in ('0', 'false', 'off')
+
+    if original is not None and current is not None and enabled(original) != enabled(current):
+        planner.miss('SECTION_TITLE_PAGE_NOT_APPLIED', 'object', ('body',), where=f'Section {index}')
+
+
+def _check_split_settings(planner, head):
+    if __package__:
+        from .hwpx_rt_sections import split_setting_changes
+    else:
+        from hwpx_rt_sections import split_setting_changes
+    # The first section keeps the template controls. The second inherits them.
+    # These view nodes already carry the normalized relationship IDs.
+    original = planner.bbody_root.find(w('sectPr'))
+    tail = planner.cbody_root.find(w('sectPr'))
+    _check_title_page(planner, original, head, 1)
+    if head.find(w('type')) is not None and not _explicit_next_page(head):
+        planner.miss('SECTION_START_NOT_APPLIED', 'object', ('body',), where='Section 1',
+                     detail='The start type of the first section changed.')
+
+    def references(sect):
+        refs = {}
+        for ref in sect if sect is not None else ():
+            if ref.tag not in (w('headerReference'), w('footerReference')):
+                continue
+            key = (ref.tag, ref.get(w('type'), 'default'))
+            refs.setdefault(key, []).append(ref.get('{%s}id' % REL))
+        return refs
+
+    expected = references(original)
+    effective = references(head)
+    for index, section in enumerate((head, tail), 1):
+        changed = split_setting_changes(original, section)
+        if changed:
+            planner.miss('SECTION_SETTING_NOT_APPLIED', 'object', ('body',), where=f'Section {index}',
+                         detail=', '.join(changed))
+        if index == 2:
+            effective.update(references(section))
+        if effective != expected:
+            planner.miss('SECTION_REFERENCE_NOT_APPLIED', 'object', ('body',), where=f'Section {index}')
+
+
 def _plan_marks(planner, marks, main_bytes, roots, parse):
     """Stage F3: turn every normalized break into an op, or report it.
 
@@ -3897,8 +4950,24 @@ def _plan_marks(planner, marks, main_bytes, roots, parse):
         else:
             planner.miss('PAGE_BREAK_NOT_APPLIED', 'paragraph', ('body',), _text_of(m.paragraph),
                          detail='%s break: no place in the template' % m.kind)
+    # Cloning clears direct HWPX breaks. When both the prototype and the
+    # user's insert start a page, their Word formatting delta is empty.
+    # Restore the explicit break and subject it to the usual break gate.
+    # document_view has already removed disabled pageBreakBefore flags.
+    for op in planner.ops:
+        if op['op'] != 'insert_para' or op.get('break'):
+            continue
+        p = op.get('cnode')
+        prototype = planner.src.get(op.get('clone'))
+        if (p is not None and p.getparent() is planner.cbody_root and
+                prototype is not None and prototype.get('pageBreak') == '1' and
+                p.find(w('pPr') + '/' + w('pageBreakBefore')) is not None):
+            op['break'] = 'page'
     sections = list(marks.get('sections', ()))
     previous = list(marks.get('baseline_sections', ()))
+    if planner.bbody_root is not None and planner.cbody_root is not None:
+        _check_title_page(planner, planner.bbody_root.find(w('sectPr')),
+                          planner.cbody_root.find(w('sectPr')), len(sections) + 1)
     key = lambda m: (m.anchor, m.offset)
     matcher = SequenceMatcher(None, [key(m) for m in previous], [key(m) for m in sections], autojunk=False)
     new = []; matched = set()
@@ -3907,6 +4976,7 @@ def _plan_marks(planner, marks, main_bytes, roots, parse):
             for b, c in zip(previous[i1:i2], sections[j1:j2]):
                 matched.add(id(b))
                 planner.section_pairs.append((b.sect_pr, c.sect_pr))
+                _check_title_page(planner, b.sect_pr, c.sect_pr, c.index + 1)
                 if _canon(b.sect_pr) != _canon(c.sect_pr):
                     planner.miss('SECTION_PROPERTIES_CHANGED', 'object', ('body',), _text_of(c.next_paragraph),
                                  detail='section %d' % c.index)
@@ -3937,6 +5007,7 @@ def _plan_marks(planner, marks, main_bytes, roots, parse):
             planner.miss('SECTION_BREAK_NOT_APPLIED', 'object', ('body',), _text_of(m.next_paragraph)
                          if m.next_paragraph is not None else '', detail=reason)
             continue
+        _check_split_settings(planner, m.sect_pr)
         planner.ops.append({'op': 'section_split', 'insert': op, 'name': paired[0] if paired else None,
                             'head': section_props_from_word(word[0]), 'tail': section_props_from_word(word[1]),
                             'loc': ('body',)})
@@ -4042,7 +5113,7 @@ class _ParagraphIds:
 
 def _apply_table_structure(ops, roots, additions):
     """Stage F2: column edits, then table settings (before any text op). Returns touched roots."""
-    plans = [op for op in ops if op['op'] in ('table_regrid', 'table_props')]
+    plans = [op for op in ops if op['op'] in ('table_regrid', 'table_props') or op.get('cell_styles')]
     if not plans:
         return set()
     if __package__:
@@ -4052,18 +5123,27 @@ def _apply_table_structure(ops, roots, additions):
     touched = set(); ids = _ParagraphIds(roots); pool = None
     for op in plans:
         if op['op'] == 'table_regrid':
-            apply_regrid(op['table'], op['plan'], ids)
+            if 'order' in op:
+                if __package__:
+                    from .hwpx_rt_order import apply_order
+                else:
+                    from hwpx_rt_order import apply_order
+                apply_order(op, ids)
+            apply_regrid(op['table'], op['plan'], ids, additions=additions)
             touched.add(op['table'].getroottree().getroot())
     for op in plans:
+        if pool is None and (op.get('cell_styles') or any(x.get('kind') == 'borderFill' for x in op.get('ops', ()))):
+            if __package__:
+                from .hwpx_rt_objects import _InsertWriter, _document
+            else:
+                from hwpx_rt_objects import _InsertWriter, _document
+            res = additions.res
+            pool = _InsertWriter(_document(), res, res.default_style_id(), False).pool
+            additions.used = True
+        if op.get('cell_styles'):
+            op['style_refs'] = {i: str(pool.border_id(v['borders'], v['shading']))
+                                for i, v in op['cell_styles'].items()}
         if op['op'] == 'table_props':
-            if pool is None and any(x.get('kind') == 'borderFill' for x in op['ops']):
-                if __package__:
-                    from .hwpx_rt_objects import _InsertWriter, _document
-                else:
-                    from hwpx_rt_objects import _InsertWriter, _document
-                res = additions.res
-                pool = _InsertWriter(_document(), res, res.default_style_id(), False).pool
-                additions.used = True
             apply_table_property_ops(op['ops'], pool)
             touched.add(op['table'].getroottree().getroot())
     return touched
@@ -4131,6 +5211,46 @@ def _format_gate(docx, out_parts, per_anchor, located=None):
     return items
 
 
+def _row_picture_gate(ops, output, parts, docx, parse):
+    """Check the image relationship at each inserted row's actual text offset."""
+    pending = {op['loc'] + (op['row_paragraph'],): op for op in ops
+               if op['op'] == 'objects' and 'row_paragraph' in op}
+    if not pending:
+        return []
+    if __package__:
+        from .hwpx_rt_apply import paragraph_inserts
+    else:
+        from hwpx_rt_apply import paragraph_inserts
+    rels = _document_rels(parts, parse)
+    tables = {key[1] for key in pending}
+    for t, table in enumerate(output.find(w('body')).iter(w('tbl'))):
+        if t not in tables:
+            continue
+        for i, row in enumerate(table.findall(w('tr'))):
+            k = 0
+            for cell in row.findall(w('tc')):
+                merge = cell.find(w('tcPr') + '/' + w('vMerge'))
+                if merge is not None and merge.get(w('val')) in (None, 'continue'):
+                    continue
+                for j, p in enumerate(cell.findall(w('p'))):
+                    key = ('tbl', t, 'row', i, 'cell', k, j)
+                    if key not in pending:
+                        continue
+                    offset, _, source = pending[key]['pictures'][0]
+                    items = paragraph_inserts(p)
+                    if len(items) != 1 or items[0][:2] != ('picture', offset):
+                        continue
+                    blips = list(items[0][2].iter('{%s}blip' % DML))
+                    if len(blips) != 1:
+                        continue
+                    rel = rels.get(blips[0].get('{%s}embed' % REL))
+                    if rel and rel[0] == 'image' and rel[2] == 'Internal' and parts.get(rel[1]) == docx[source]:
+                        del pending[key]
+                k += 1
+    return [_object_failure('PICTURE_INSERT_NOT_APPLIED', 'picture', op,
+                            ValueError('Inserted row image or text offset did not round-trip')) for op in pending.values()]
+
+
 def _picture_gate(ops, data, docx):
     """Each inserted PNG/JPEG picture's bytes must be a BinData part of the output."""
     import hashlib
@@ -4165,7 +5285,8 @@ def run_aligned(**kwargs):
 
 
 def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, relmaps, records,
-                 package_issues, allow_partial, parse, story_parts=None, skip_format=None):
+                 package_issues, allow_partial, parse, story_parts=None, skip_format=None, apply_picture_edits=False,
+                 legacy_form_pagination=False):
     if __package__:
         from .hwpx_xml import Source
     else:
@@ -4198,24 +5319,31 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
     with ZipFile(io.BytesIO(raw_template)) as archive:
         sections = list(Source(archive).sections)
         roots = {part: parse(archive.read(part)) for part in sections}
+        minima = row_height_bindings.existing(archive, roots)
     by_name = {r['name']: r for r in records}
-    src = {}
-    for rec in records:
-        root = roots.get(rec['part'])
-        try:
-            node = root.find(rec['path']) if root is not None else None
-        except (SyntaxError, ValueError):
-            node = None
-        if node is not None and node.tag == h('p'):
-            src[rec['name']] = node
+    if __package__:
+        from .hwpx_anchor_index import source_paragraphs
+    else:
+        from hwpx_anchor_index import source_paragraphs
+    src = source_paragraphs(roots, records)
     source_records = {p: n for n, p in src.items()}
     template_chars = hwpx_chars(roots.values())
+    docx = (story_parts or {}).get('__docx__')
+    label = None
+    if apply_picture_edits and docx and not package_issues and raw_view.find('.//' + _WP + 'inline') is not None:
+        label = _plan_picture_label(roots, baseline, current, parse(baseline_data), raw_view,
+                                    expected_parts, docx, parse)
+        if label:
+            bmodel = docx_model(label[0])
     planner = Planner(bmodel, cmodel, by_name, src, source_records)
+    if label:
+        planner.ops.append(label[1])
+    planner.row_heights = marks.get('row_heights', {})
     planner.view_norm = marks.get('view_norm') or {}
     planner.current_norm = marks.get('current_norm')
-    docx = (story_parts or {}).get('__docx__')
     if docx is not None:
-        _object_resolvers(planner, docx, relmaps.get(MAIN, {}), main_bytes, parse)
+        _object_resolvers(planner, docx, relmaps.get(MAIN, {}), main_bytes, parse,
+                          hyperlink_fragments=relmaps.get('__hyperlink_fragments__:' + MAIN))
     planner.run()
     _plan_marks(planner, marks, main_bytes, roots, parse)
     story = _plan_stories(planner, roots, baseline_data, expected_parts, docx, package_issues, parse)
@@ -4234,6 +5362,12 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
         item.setdefault('guidance', GUIDANCE['DEFAULT'])
         unapplied.append(item)
     unapplied.extend(planner.unapplied)
+    picture_issues = list(_picture_position_issues(baseline_norm, current_norm))
+    picture_issues.extend(_inline_picture_issues(baseline_norm, planner, expected_parts, parse))
+    picture_plan = _plan_picture_edits(roots, planner, expected_parts, parse, picture_issues) if apply_picture_edits else None
+    if not picture_plan:
+        unapplied.extend(picture_issues)
+    unapplied.extend(_chart_reference_issues(baseline_norm, planner, expected_parts, parse))
     names = set(by_name)
 
     def styles(parts):
@@ -4299,8 +5433,19 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
         failed = _prebuild_tables(planner, additions, docx)
         table_touched = _apply_table_structure(planner.ops, roots, additions)
         stats, notes, layout_kept, touched = apply_ops(planner.ops, roots, src, by_name,
-                                                       {'build_table': lambda op: op['built']})
+                                                       {'build_table': lambda op: op['built']}, additions=additions,
+                                                       inserted_runs=marks.get('inserted_runs'))
         touched |= table_touched
+        if picture_plan:
+            for pic, candidate in picture_plan[0]:
+                touched.add(pic.getroottree().getroot())
+                pic.getparent().replace(pic, candidate)
+            stats['pictures_edited'] = len(picture_plan[0])
+            warnings.append({'code': 'PICTURE_EDITS_DISPLAY_UNVERIFIED', 'count': len(picture_plan[0]),
+                             'message': 'Picture settings were updated. Display in Hancom Office has not been verified.'})
+            if picture_plan[2]:
+                warnings.append({'code': 'PICTURE_CROP_ROUNDED', 'unit': '0.001%', 'items': picture_plan[2],
+                                 'message': 'Crop edges were rounded to integer HWPX coordinates.'})
         failed += _apply_objects(planner.ops, src, roots, additions, docx, touched)
         rich_failed, rich_chars = _apply_rich(planner.ops, src, additions, docx, touched)
         failed += rich_failed
@@ -4339,7 +5484,12 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
             data = buffer.getvalue()
         else:
             data = raw_template
-        out_parts = reconvert_package(data)
+        if data is not raw_template:
+            minima.update(op['minimum_row'] for op in planner.ops if 'minimum_row' in op)
+            data = row_height_bindings.save(data, roots, minima)
+        # Match the fully validated baseline generator, including whether it
+        # adds a final paragraph after a full-page attachment table.
+        out_parts = reconvert_package(data, legacy_form_pagination=True) if legacy_form_pagination else reconvert_package(data)
         output_view = document_view(normalize(parse(out_parts[MAIN])))
         if marks.get('sections'):
             # The current view has its section breaks taken out (F3); compare like with like.
@@ -4350,11 +5500,15 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
             normalize_section_breaks(output_view)
         mismatches = gate_compare(current, output_view)
         picture_mismatches = _picture_gate(planner.ops, data, docx) + _merge_structure_gate(planner.merge_checks)
+        if picture_plan and _editable_pictures(output_view, out_parts, parse) != picture_plan[1]:
+            picture_mismatches.append(_object_failure('TEXT_NOT_CONSERVED', 'picture', {'loc': ('body',)},
+                                                      ValueError('Edited picture did not round-trip')))
+        picture_mismatches += _row_picture_gate(planner.ops, output_view, out_parts, docx, parse)
         picture_mismatches += _format_gate(docx, out_parts, per_anchor, located)
         picture_mismatches += _table_gate(planner.table_checks, output_view)
         picture_mismatches += _mark_gates(planner, marks, out_parts, main_bytes, parse)
         picture_mismatches += _story_gate(story, out_parts, docx)
-        picture_mismatches += _rich_gate(planner.ops, out_parts, docx)
+        picture_mismatches += _rich_gate(planner.ops, out_parts, docx, planner.raw_root)
     except Exception as exc:   # never a raw error: refuse with a clean item
         return {'status': 'refuse', 'unapplied': [failure_item(exc)] + unapplied, 'formatting_not_applied': fmt,
                 'warnings': warnings}
@@ -4404,6 +5558,12 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
                     'guidance': GUIDANCE['TEXT_NOT_CONSERVED']} for m in unexplained[:20]]
         return {'status': 'refuse', 'unapplied': refusal + unapplied, 'formatting_not_applied': fmt,
                 'warnings': warnings, 'gate': {'mismatches': len(mismatches), 'unexplained': len(unexplained)}}
+    if additions.used:
+        for diagnostic in additions.res.diagnostics:
+            if diagnostic.get('reason') == 'IMAGE_TRANSFORM_NOT_APPLIED':
+                warnings.append({'code': diagnostic['reason'], 'message': diagnostic['detail'],
+                                 'attributes': diagnostic['attributes']})
+    warnings.extend(row_height_warnings(sum(1 for op in planner.ops if op.get('exact_height'))))
     if layout_kept:
         warnings.append({'code': 'LAYOUT_CACHE_UNVERIFIED', 'message': 'Edited paragraphs retain source layout caches; rendering has not been verified.'})
     if notes:
@@ -4414,11 +5574,17 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
         warnings.append({'code': 'HEADER_FOOTER_FORMAT_NOT_APPLIED', 'message': 'Word changed only the representation of header or footer content (for example a page-number field); the template keeps its own.', 'parts': cleared_stories})
     if fedits and 'list' in fmt:
         warnings.append({'code': 'LIST_FORMAT_NOT_APPLIED', 'message': 'Bullets or numbering added in Word could not be applied; the text is applied with the form\'s own paragraph format.'})
+    if planner.ignored_cell_widths:
+        warnings.append({'code': 'CELL_PREFERRED_WIDTH_NOT_APPLIED', 'count': planner.ignored_cell_widths,
+                         'message': 'The Word table grid was unchanged. Changed preferred cell widths were not applied.'})
     if fmt:
         warnings.append({'code': 'FORMATTING_CHANGE_NOT_APPLIED', 'message': 'Formatting changes are not applied to the template.', 'kinds': fmt})
     rich = [i for op in planner.ops if op['op'] == 'rich' and op.get('applied') for i in op['items']]
     if any(i['kind'] == 'memo' and i.get('done') for i in rich):
         warnings.append({'code': 'MEMO_DONE_STATE_NOT_APPLIED', 'message': 'Word marked a comment as done; Hancom memos have no such state.'})
+    if any(i['kind'] == 'memo' and i.get('reply') for i in rich):
+        warnings.append({'code': 'MEMO_REPLY_THREAD_NOT_APPLIED',
+                         'message': 'Word replies were written as separate memos without their parent links.'})
     if any(i['kind'] == 'chart' for i in rich):
         warnings.append({'code': 'CHART_WORKBOOK_NOT_COPIED', 'message': 'A chart added in Word is copied with its cached data; its embedded workbook is not copied and Hancom display has not been verified.'})
     if any(i['kind'] in ('footnote', 'endnote', 'memo', 'textbox') for i in rich):

@@ -51,16 +51,23 @@ def color(s):
 
 
 if __package__:
-    from .font_metrics import resolve_face, advance, win_span
+    from .font_metrics import resolve_face, advance, hwpx_line_span as win_span
+    from .mac_word_fonts import available_families
     from .hwp5_ooxml import list_geometry
 else:
-    from font_metrics import resolve_face, advance, win_span
+    from font_metrics import resolve_face, advance, hwpx_line_span as win_span
+    from mac_word_fonts import available_families
     from hwp5_ooxml import list_geometry
 
 
 class Styles:
-    def __init__(self,engine,head):
+    def __init__(self,engine,head,*,fallback_line_metrics=False):
         self.e=engine
+        self.fallback_line_metrics=fallback_line_metrics
+        self.used_measured_line_metrics=False
+        # Only new DOCX imports carry this producer marker. Preserve the
+        # substitution policy of native forms and existing round-trip anchors.
+        self.word_faces = available_families() if engine.version.get("application") == "hwp-free" else ()
         self.maps={kind:{el.get("id"):el for el in head.iterfind(".//{*}"+kind)}
                    for kind in ("borderFill","charPr","paraPr","numbering","bullet","tabPr","style")}
         self.faces={el.get("lang","").lower():{x.get("id"):x.get("face") for x in el}
@@ -100,6 +107,8 @@ class Styles:
     def face(self, refs, script):
         name=self.faces.get(script,{}).get(attr(refs,script),"맑은 고딕")
         primary=self.face(refs,"hangul") if script!="hangul" else None
+        if name and name.casefold() in self.word_faces:
+            return name
         substitute=resolve_face(name,primary,script)
         if name!=substitute:self.e.subst[name]=substitute
         return substitute
@@ -169,8 +178,11 @@ class Styles:
         if off:w(props,"position",val=round(height*off/5000))
         for label in ("sz","szCs"):w(props,label,val=max(2,min(1638,round(height*rel/5000))))
         u=first(s,"underline")
+        # Word can resave a disabled, coloured underline as a colour-only
+        # w:u. Omit the inactive colour so the run never acquires a line.
+        line_color=color(attr(u,"color")) if attr(u,"type","NONE")!="NONE" or self.e.legacy_underline_color else None
         w(props,"u",val=({"DASH":"dash","DOT":"dotted","DOUBLE":"double","DOUBLE_SLIM":"double","WAVE":"wave","DASH_DOT":"dotDash","DASH_DOT_DOT":"dotDotDash"}.get(attr(u,"shape"),"single")
-                         if attr(u,"type","NONE")!="NONE" else "none"),color=color(attr(u,"color")))
+                         if attr(u,"type","NONE")!="NONE" else "none"),color=line_color)
         cs=self.maps["borderFill"].get(s.get("borderFillIDRef"))
         if cs is not None:
             side=next((ch for ch in cs if local(ch).endswith("Border") and attr(ch,"type","NONE")!="NONE"),None)
@@ -259,7 +271,9 @@ class Styles:
         char=self.maps["charPr"].get(char_key)
         if spacing is not None and spacing.get(q("w:lineRule"))=="auto" and char is not None:
             face=self.face(first(char,"fontRef"),"hangul")
-            spacing.set(q("w:line"),str(max(1,round(int(spacing.get(q("w:line")))/win_span(face)*32/41.5))))
+            span=1.0 if self.fallback_line_metrics else win_span(face)
+            self.used_measured_line_metrics |= span != 1.0
+            spacing.set(q("w:line"),str(max(1,round(int(spacing.get(q("w:line")))/span*32/41.5))))
         src=self.maps["paraPr"].get(key)
         h=first(src,"heading")
         kind=attr(h,"type")

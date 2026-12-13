@@ -105,6 +105,11 @@ def _raw_state(sdt):
     if box is None:
         return None
     node = next((x for x in box if _local(x.tag) == 'checked'), None)
+    return checkbox_state(node)
+
+
+def checkbox_state(node):
+    """Shared state semantics for new imports and template comparisons."""
     if node is None:
         return False
     value = next((v for k, v in node.attrib.items() if _local(k) == 'val'), None)

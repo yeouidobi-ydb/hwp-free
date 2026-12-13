@@ -63,9 +63,10 @@ SIMPLE = [(0, 0, 1, 'A0'), (0, 1, 1, 'A1'),
           (3, 1, 1, 'D1')]
 
 
-def merged_template(path, nested=False, layout=None):
+def merged_template(path, nested=False, layout=None, heights=None, named=False):
     layout = layout or LAYOUT
     rows_count = max(r + s for r, _, s, _ in layout)
+    heights = heights or [1000] * rows_count
     cols_count = max(c for _, c, _, _ in layout) + 1
     section = STD.fromstring(minimal_section())
     section.find('.//{%s}t' % HP).text = '표 앞'
@@ -79,11 +80,15 @@ def merged_template(path, nested=False, layout=None):
         return r
     host = paragraph(section, None)
     tbl = STD.SubElement(host, qn('hp', 'tbl'), rowCnt=str(rows_count), colCnt=str(cols_count), borderFillIDRef='1')
-    STD.SubElement(tbl, qn('hp', 'sz'), width=str(3000 * cols_count), height=str(1000 * rows_count))
+    STD.SubElement(tbl, qn('hp', 'sz'), width=str(3000 * cols_count), height=str(sum(heights)))
     rows = [STD.SubElement(tbl, qn('hp', 'tr')) for _ in range(rows_count)]
     for row, col, span, value in layout:
         cell = STD.SubElement(rows[row], qn('hp', 'tc'), borderFillIDRef='1')
         sub = STD.SubElement(cell, qn('hp', 'subList'))
+        if named:
+            cell.set('name', 'Field-%s' % value)
+            sub.attrib.update(id=str(ident[0]), linkListIDRef='12', linkListNextIDRef='13',
+                              hasTextRef='1', hasNumRef='1')
         run = paragraph(sub, value)
         if nested and value in ('C2', 'D2'):
             inner = STD.SubElement(run, qn('hp', 'tbl'), rowCnt='1', colCnt='1', borderFillIDRef='1')
@@ -95,7 +100,7 @@ def merged_template(path, nested=False, layout=None):
             STD.SubElement(icell, qn('hp', 'cellSz'), width='2000', height='800')
         STD.SubElement(cell, qn('hp', 'cellAddr'), colAddr=str(col), rowAddr=str(row))
         STD.SubElement(cell, qn('hp', 'cellSpan'), colSpan='1', rowSpan=str(span))
-        STD.SubElement(cell, qn('hp', 'cellSz'), width='3000', height=str(1000 * span))
+        STD.SubElement(cell, qn('hp', 'cellSz'), width='3000', height=str(sum(heights[row:row + span])))
     paragraph(section, '표 뒤')
     pkg = HWPXPackage()
     pkg.register_section(section, index=0)
@@ -209,6 +214,18 @@ class MergedRows(unittest.TestCase):
         self.assertTrue(all(x.get('guidance') for x in result['unapplied']), result)
 
     # ------------------------------------------------------------------ tests
+    def test_contradictory_merge_controls_are_never_applied(self):
+        def edit(tbl):
+            rows = self.rows(tbl)
+            row = self.new_row(rows[1], ['', 'NEWB', 'NEWC'], continues=(0,))
+            props = row.find(w('tc') + '/' + w('tcPr'))
+            ET.SubElement(props, w('vMerge'), {w('val'): 'restart'})
+            rows[1].addnext(row)
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.assertRefused(self.edit(edit, partial=partial), 'VERTICAL_MERGE_STRUCTURE_MISMATCH')
+                self.assertFalse(self.out.exists())
+
     def test_insert_inside_a_merge_grows_it(self):
         def edit(tbl):
             rows = self.rows(tbl)
@@ -347,6 +364,98 @@ class MergedMiddleRow(MergedRows):
     """One three-row merge (M0, rows 1-3); its middle row starts no merge."""
     grid_layout = SIMPLE
 
+    def test_delete_origin_promotes_same_cell_and_preserves_remaining_height(self):
+        for count in (2, 3):
+            heights = [1001, 2002, 3003][:count]
+            for mode in ('bookmarked', 'unmarked', 'blank'):
+                with self.subTest(count=count, mode=mode):
+                    text = '' if mode == 'blank' else 'M0'
+                    layout = [(0, 0, count, text)] + [(i, 1, 1, 'M0-%d' % i) for i in range(count)]
+                    self.template = self.folder / ('origin-%d-%s.hwpx' % (count, mode))
+                    merged_template(self.template, layout=layout, heights=heights)
+                    self.invoke('convert', self.template, '--roundtrip-anchors', '-o', self.docx, '--overwrite')
+                    with ZipFile(self.docx) as z:
+                        self.parts = {name: z.read(name) for name in z.namelist()}
+
+                    def edit(tbl):
+                        top, next_row = self.rows(tbl)[:2]
+                        cell = next_row.find(w('tc'))
+                        if mode != 'blank':
+                            origin = top.find(w('tc'))
+                            next_row.replace(cell, origin)
+                            cell = origin
+                        if mode == 'unmarked':
+                            for mark in list(cell.iter(w('bookmarkStart'), w('bookmarkEnd'))):
+                                mark.getparent().remove(mark)
+                        self.merge_mark(cell, 'restart' if count == 3 else None)
+                        tbl.remove(top)
+
+                    self.assertPublished(self.edit(edit))
+                    self.assertEqual(self.layout(), [(0, 0, count - 1, text)] +
+                                     [(i - 1, 1, 1, 'M0-%d' % i) for i in range(1, count)])
+                    self.assertEqual(self.height(text), sum(heights[1:]))
+                    self.assertEqual(int(self.table().find(h('sz')).get('height')), sum(heights[1:]))
+                    with ZipFile(self.template) as z:
+                        original = ET.fromstring(z.read(SECTION)).find('.//' + h('tc'))
+                    current = self.table().find('.//' + h('tc'))
+                    for tag in ('p', 'run'):
+                        self.assertEqual(current.find('.//' + h(tag)).attrib, original.find('.//' + h(tag)).attrib)
+
+    def test_orphan_continue_cannot_inherit_the_origin(self):
+        def edit(tbl):
+            tbl.remove(self.rows(tbl)[1])
+        self.assertFalse(self.edit(edit).get('ok'))
+        self.assertFalse(self.out.exists())
+
+    def test_multiple_merge_origins_move_to_the_first_surviving_row(self):
+        layout = [(0, 0, 3, 'M0'), (3, 0, 3, 'M3')] + [(i, 1, 1, str(i)) for i in range(6)]
+        heights = [1001 * (i + 1) for i in range(6)]
+        self.template = self.folder / 'two-origins.hwpx'
+        merged_template(self.template, layout=layout, heights=heights)
+        self.invoke('convert', self.template, '--roundtrip-anchors', '-o', self.docx, '--overwrite')
+        with ZipFile(self.docx) as z:
+            self.parts = {name: z.read(name) for name in z.namelist()}
+        for removed in (1, 2):
+            with self.subTest(removed=removed):
+                def edit(tbl):
+                    rows = self.rows(tbl)
+                    for i in (0, 3):
+                        cell = rows[i].find(w('tc'))
+                        survivor = rows[i + removed]
+                        survivor.replace(survivor.find(w('tc')), cell)
+                        self.merge_mark(cell, 'restart' if removed == 1 else None)
+                        if i == 3:
+                            next(cell.iter(w('t'))).text = '-1.00'
+                        for row in rows[i:i + removed]:
+                            tbl.remove(row)
+
+                self.assertPublished(self.edit(edit))
+                span = 3 - removed
+                expected = []
+                for i, text in ((0, 'M0'), (3, '-1.00')):
+                    first = 0 if i == 0 else span
+                    expected.append((first, 0, span, text))
+                    expected.extend((first + k, 1, 1, str(i + removed + k)) for k in range(span))
+                    self.assertEqual(self.height(text), sum(heights[i + removed:i + 3]))
+                self.assertEqual(self.layout(), expected)
+                self.assertEqual(int(self.table().find(h('sz')).get('height')), self.height('M0') + self.height('-1.00'))
+
+    def test_promoted_edit_must_keep_its_anchor_and_nonempty_content(self):
+        for replacement in ('', '  ', 'changed-without-bookmark'):
+            with self.subTest(replacement=replacement):
+                def edit(tbl):
+                    top, survivor = self.rows(tbl)[1:3]
+                    cell = top.find(w('tc'))
+                    survivor.replace(survivor.find(w('tc')), cell)
+                    next(cell.iter(w('t'))).text = replacement
+                    if replacement.strip():
+                        for mark in list(cell.iter(w('bookmarkStart'), w('bookmarkEnd'))):
+                            mark.getparent().remove(mark)
+                    tbl.remove(top)
+
+                self.assertFalse(self.edit(edit).get('ok'))
+                self.assertFalse(self.out.exists())
+
     def test_delete_middle_row_of_a_merge(self):
         def edit(tbl):
             tbl.remove(self.rows(tbl)[2])
@@ -356,6 +465,75 @@ class MergedMiddleRow(MergedRows):
                                          (2, 1, 1, 'D1')])
         self.assertEqual(self.height('M0'), 2000)
         self.assertEqual(self.table().find(h('sz')).get('height'), '3000')
+
+    def test_inserted_cells_do_not_inherit_names_or_text_container_links(self):
+        for merged in (False, True):
+            with self.subTest(merged=merged):
+                layout = [(0, 0, 2 if merged else 1, 'M0'), (0, 1, 1, 'A'), (1, 1, 1, 'B')]
+                if not merged:
+                    layout.insert(2, (1, 0, 1, 'M1'))
+                self.template = self.folder / ('named-%s.hwpx' % merged)
+                merged_template(self.template, layout=layout, named=True)
+                self.invoke('convert', self.template, '--roundtrip-anchors', '-o', self.docx, '--overwrite')
+                with ZipFile(self.docx) as z:
+                    self.parts = {name: z.read(name) for name in z.namelist()}
+
+                def insert(tbl):
+                    top = self.rows(tbl)[0]
+                    top.addnext(self.new_row(top, ['' if merged else 'X', 'Y'], (0,) if merged else ()))
+
+                result = self.edit(insert)
+                self.assertTrue(result.get('ok'), result)
+                self.assertEqual(result['path'], 'aligned' if merged else 'strict')
+                self.assertEqual(result['unapplied'], [])
+                self.assertTrue(result['verification']['ok'])
+                def identities(row):
+                    return [(c.get('name'), dict(c.find(h('subList')).attrib)) for c in row.findall(h('tc'))]
+                with ZipFile(self.template) as z:
+                    before = ET.fromstring(z.read(SECTION)).find('.//' + h('tbl')).findall(h('tr'))
+                top, new, bottom = self.table().findall(h('tr'))
+                self.assertEqual([identities(top), identities(bottom)], [identities(r) for r in before])
+                clean = ('', dict(id='', linkListIDRef='0', linkListNextIDRef='0', hasTextRef='0', hasNumRef='0'))
+                self.assertEqual(identities(new), [clean] if merged else [clean, clean])
+
+    def test_explicit_height_on_inserted_rows(self):
+        for merged in (True, False):
+            layout = [(0, 0, 2 if merged else 1, 'M0'), (0, 1, 1, 'A'), (1, 1, 1, 'B')]
+            if not merged:
+                layout.insert(2, (1, 0, 1, 'M1'))
+            template = self.folder / ('uneven-%s.hwpx' % merged)
+            merged_template(template, layout=layout, heights=[1001, 3002])
+            self.template = template
+            prepared = template.with_suffix('.docx')
+            self.invoke('convert', template, '--roundtrip-anchors', '-o', prepared)
+            with ZipFile(prepared) as z:
+                self.parts = {name: z.read(name) for name in z.namelist()}
+            for rule in ('exact', 'atLeast', 'default', 'auto', None):
+                with self.subTest(merged=merged, rule=rule):
+                    def insert(tbl):
+                        top = self.rows(tbl)[0]
+                        row = self.new_row(top, ['', 'NEW'] if merged else ['X', 'NEW'], (0,) if merged else ())
+                        size = row.find(w('trPr') + '/' + w('trHeight'))
+                        if rule is None:
+                            size.getparent().remove(size)
+                        else:
+                            size.set(w('val'), '400')
+                            if rule == 'default':
+                                size.attrib.pop(w('hRule'), None)
+                            else:
+                                size.set(w('hRule'), rule)
+                        top.addnext(row)
+                    result = self.edit(insert)
+                    self.assertTrue(result.get('ok'), result)
+                    self.assertEqual(result['path'], 'aligned' if merged else 'strict')
+                    self.assertEqual(result['unapplied'], [])
+                    self.assertTrue(result['verification']['ok'])
+                    height = 1001 if rule in ('auto', None) else 2000
+                    self.assertEqual([self.height(t) for t in ('A', 'NEW', 'B')], [1001, height, 3002])
+                    self.assertEqual(int(self.table().find(h('sz')).get('height')), 4003 + height)
+                    self.assertEqual(self.height('M0' if merged else 'X'), 4003 + height if merged else height)
+                    self.assertEqual('ROW_HEIGHT_RULE_NOT_PRESERVED' in {x['code'] for x in result['warnings']},
+                                     rule == 'exact')
 
     # The tests of the 5x3 layout do not apply to this table.
     test_insert_inside_a_merge_grows_it = None

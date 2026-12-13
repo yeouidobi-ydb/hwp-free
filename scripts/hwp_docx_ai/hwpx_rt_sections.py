@@ -455,6 +455,65 @@ def _canonical(node):
             (node.text or '').strip(), tuple(_canonical(c) for c in node if isinstance(c.tag, str)))
 
 
+def normalize_split_defaults(section):
+    """Remove default spellings from a comparison view, never the saved DOCX."""
+    if section is None:
+        return
+    for cols in section.findall(w('cols')):
+        if cols.get(w('sep')) in ('0', 'false', 'off'):
+            del cols.attrib[w('sep')]
+    for num in section.findall(w('pgNumType')):
+        if num.get(w('fmt')) == 'decimal':
+            del num.attrib[w('fmt')]
+        if not num.attrib and not len(num) and not (num.text or '').strip():
+            section.remove(num)
+    for rtl in section.findall(w('rtlGutter')):
+        if (rtl.get(w('val')) in ('0', 'false', 'off') and len(rtl.attrib) == 1
+                and not len(rtl) and not (rtl.text or '').strip()):
+            section.remove(rtl)
+
+
+def split_setting_changes(original, current):
+    """Find changes the split writer cannot express, including sub-properties.
+
+    Section starts, first-page mode and story inheritance have separate gates.
+    Only the remaining values written by apply_section_props may differ.
+    """
+    written = {
+        'pgSz': ('w', 'h', 'orient'),
+        'pgMar': ('top', 'bottom', 'left', 'right', 'header', 'footer', 'gutter'),
+        'pgNumType': ('start',),
+        'cols': ('num', 'space', 'equalWidth'),
+    }
+
+    def residual(section):
+        out = {}
+        if section is None:
+            return out
+        section = copy.deepcopy(section)
+        normalize_split_defaults(section)
+        for node in section:
+            if node.tag in (w('type'), w('titlePg'), w('headerReference'), w('footerReference')):
+                continue
+            name = _local(node.tag)
+            if name in written and node.tag == w(name):
+                for attr in written[name]:
+                    node.attrib.pop(w(attr), None)
+                if name == 'cols':
+                    for col in node.findall(w('col')):
+                        col.attrib.pop(w('w'), None)
+                        col.attrib.pop(w('space'), None)
+                        if not col.attrib and not len(col) and not (col.text or '').strip():
+                            node.remove(col)
+                if not node.attrib and not len(node) and not (node.text or '').strip():
+                    continue
+            out.setdefault(name, []).append(_canonical(node))
+        return out
+
+    before, after = residual(original), residual(current)
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
 def section_change(baseline_sect_pr, current_sect_pr):
     """Classify a Word section difference.
 

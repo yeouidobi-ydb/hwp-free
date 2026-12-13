@@ -11,7 +11,7 @@ import unittest
 from zipfile import ZipFile
 
 from lxml import etree as ET
-from test_docx_to_hwpx import template_hwpx, main, MAIN, W, w
+from test_docx_to_hwpx import template_hwpx, main, rewrite, MAIN, W, w
 
 from hwp_docx_ai import hwpx_align
 from hwp_docx_ai.hwpx_roundtrip import _parse
@@ -61,7 +61,7 @@ def hwpx_tokens(p):
     for t in p.iter(h('t')):
         out.append(t.text or '')
         for child in t:
-            out.append({'tab': '\t', 'lineBreak': '\n'}.get(ET.QName(child).localname, ''))
+            out.append({'tab': '\t', 'lineBreak': '\n', 'fwSpace': ' '}.get(ET.QName(child).localname, ''))
             out.append(child.tail or '')
     return ''.join(out)
 
@@ -125,6 +125,108 @@ class RoundtripV2(unittest.TestCase):
         self.assertTrue(all(x.get('guidance') for x in result['unapplied']), result)
         self.assertFalse(self.out.exists())
 
+    def prepare_section_head(self, header=None):
+        from docx import Document
+        source = self.folder / 'source.docx'
+        doc = Document()
+        if header is not None:
+            doc.sections[0].header.paragraphs[0].text = header
+        doc.add_paragraph('제목100')
+        doc.add_paragraph('이후200')
+        doc.save(source)
+        self.template = self.folder / 'section.hwpx'
+        self.docx = self.folder / 'section.docx'
+        for command in [('docx-to-hwpx', source, '-o', self.template, '--verify'),
+                        ('convert', self.template, '--roundtrip-anchors', '-o', self.docx)]:
+            code, report = self.invoke(*command)
+            self.assertEqual(code, 0, report)
+        with ZipFile(self.docx) as z:
+            self.parts = {name: z.read(name) for name in z.namelist()}
+        with ZipFile(self.template) as z:
+            return ET.fromstring(z.read(SECTION)).find(h('p'))
+
+    def test_first_paragraph_ignores_only_empty_story_placeholders(self):
+        original = self.prepare_section_head()
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                def edit(root):
+                    p = para(root, '제목100')
+                    self.assertIsNotNone(p.find(w('bookmarkStart')))
+                    if replace:
+                        p.getparent().replace(p, new_para('수정300'))
+                    else:
+                        for t in p.iter(w('t')):
+                            t.text = t.text.replace('제목', '수정').replace('100', '300')
+                code, report = self.edit(edit)
+                self.assertEqual(code, 0, report)
+                self.assertEqual(report['path'], 'aligned' if replace else 'strict')
+                self.assertTrue(report['verification']['ok'])
+                self.assertEqual(self.body(), ['수정300', '이후200'])
+                first = self.section().find(h('p'))
+                self.assertEqual(ET.tostring(first[0]), ET.tostring(original[0]))
+                self.assertEqual(''.join(t.text or '' for t in first.findall(h('run') + '/' + h('t'))), '수정300')
+
+    def test_previous_section_head_manifest_and_forged_story_index(self):
+        import base64
+        from unittest.mock import patch
+        from hwp_docx_ai.hwpx_roundtrip import ITEM
+
+        with patch('hwp_docx_ai.hwpx_roundtrip._empty_story_prefix', return_value=0):
+            self.prepare_section_head()
+        self.assertIsNone(para(ET.fromstring(self.parts[MAIN]), '제목100').find(w('bookmarkStart')))
+        code, report = self.edit(lambda root: set_runs(para(root, '이후200'), '변경'))
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.body(), ['제목100', '변경'])
+        self.invoke('convert', self.template, '--roundtrip-anchors', '-o', self.docx, '--overwrite')
+        with ZipFile(self.docx) as z:
+            self.parts = {name: z.read(name) for name in z.namelist()}
+        root = ET.fromstring(self.parts[ITEM])
+        manifest = json.loads(base64.b64decode(root.text))
+        record = next(r for r in manifest['anchors'] if r['text'] == '제목100')
+        self.assertEqual(record['segments'][0]['text_index'], 2)
+        record['segments'][0]['text_index'] = 0
+        root.text = base64.b64encode(json.dumps(manifest).encode()).decode()
+        self.parts[ITEM] = ET.tostring(root)
+        before = self.out.read_bytes()
+        code, report = self.edit(lambda root: set_runs(para(root, '제목100'), '변경'))
+        self.assertNotEqual(code, 0, report)
+        self.assertEqual(report['error_code'], 'ANCHORS_LOST')
+        self.assertEqual(self.out.read_bytes(), before)
+
+    def test_section_head_formatting_leaves_the_control_run_intact(self):
+        original = self.prepare_section_head()
+        def edit(root):
+            p = para(root, '제목100')
+            r = p.findall(w('r'))[-1]
+            self.assertEqual(r.find(w('t')).text, '100')
+            r.find(w('t')).text = '300'
+            ET.SubElement(r.find(w('rPr')), w('b'))
+            p.find(w('pPr') + '/' + w('jc')).set(w('val'), 'center')
+        code, report = self.edit(edit)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report['verification']['ok'])
+        self.assertEqual(report.get('formatting_not_applied', []), [])
+        self.assertEqual(set(report['formatting_applied']), {'alignment', 'bold'})
+        self.assertEqual(self.body(), ['제목300', '이후200'])
+        self.assertEqual(ET.tostring(self.section().find(h('p'))[0]), ET.tostring(original[0]))
+
+    def test_section_head_with_nested_control_is_not_plain_text(self):
+        from hwp_docx_ai.hwpx_roundtrip import _empty_story_prefix
+        paragraph = self.prepare_section_head()
+        self.assertEqual(_empty_story_prefix(paragraph), 2)
+        for kind in ('pic', 'rect', 'ctrl', 'checkBtn'):
+            with self.subTest(kind=kind):
+                story_run = paragraph.find('.//' + h('header') + '//' + h('run'))
+                control = ET.SubElement(story_run, h(kind))
+                self.assertEqual(_empty_story_prefix(paragraph), 0)
+                story_run.remove(control)
+
+    def test_matching_header_text_still_prevents_first_paragraph_mapping(self):
+        self.prepare_section_head('제목100')
+        self.assertIsNone(para(ET.fromstring(self.parts[MAIN]), '제목100').find(w('bookmarkStart')))
+        _, result = self.edit(lambda root: set_runs(para(root, '제목100'), '변경'))
+        self.assertRefused(result, 'UNANCHORED_PARAGRAPH_CHANGED')
+
     # ----------------------------------------------------------------- operations
     def test_untouched_document_stays_on_strict_path(self):
         code, result = self.edit(lambda root: None)
@@ -141,6 +243,29 @@ class RoundtripV2(unittest.TestCase):
         self.assertIsNotNone(cell_p.find('.//' + h('tab')))
         self.assertIsNotNone(cell_p.find('.//' + h('lineBreak')))
         self.assertIsNone(cell_p.find(h('linesegarray')))
+
+    def test_tabs_and_breaks_preserve_a_fixed_space_inside_a_cell(self):
+        def protected_space(section):
+            cell = next(t for t in section.iter(h('t')) if t.text == '원래 행')
+            cell.text = '원래'
+            ET.SubElement(cell, h('fwSpace')).tail = '행'
+
+        original = self.template
+        self.template = self.folder / 'protected-space.hwpx'
+        rewrite(original, self.template, protected_space, part=SECTION)
+        code, result = self.invoke('convert', self.template, '--roundtrip-anchors', '-o', self.docx, '--overwrite')
+        self.assertEqual(code, 0, result)
+        with ZipFile(self.docx) as z:
+            self.parts = {entry.filename: z.read(entry) for entry in z.infolist()}
+        code, result = self.edit(lambda root: set_runs(
+            para(root, '원래 행'), '원래', '\n', '항목', '\t', '값 행', '\n', '추가', '\t', '끝'))
+        self.assertEqual(code, 0, result)
+        self.assertAligned(result)
+        rows, table = self.cells()
+        self.assertEqual(rows, [[['항목']], [['원래\n항목\t값 행\n추가\t끝']]])
+        text = table.findall(h('tr'))[1].find('.//' + h('t'))
+        self.assertEqual([ET.QName(child).localname for child in text],
+                         ['lineBreak', 'tab', 'fwSpace', 'lineBreak', 'tab'])
 
     def test_enter_in_cell_splits_paragraph(self):
         def split(root):

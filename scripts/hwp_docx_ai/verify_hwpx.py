@@ -176,7 +176,9 @@ def _resolve(href, names):
     return None
 
 
-def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixtures=True, skipped_image_parts=()):
+def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixtures=True, skipped_image_parts=(),
+                recalculate_sum=False, editable_equations=False, apply_picture_edits=False,
+                preserve_linked_textboxes=False):
     """Return checks, diagnostics and counts from a freshly opened package.
 
     Set allow_legacy_fixtures=False for unconditional authoring checks on every
@@ -482,7 +484,10 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
     if source_docx is not None:
         checks["source_docx_semantics"] = False
         try:
-            comparison = _semantic_compare(path, source_docx, skipped_image_parts=skipped_image_parts)
+            comparison = _semantic_compare(path, source_docx, skipped_image_parts=skipped_image_parts,
+                                           recalculate_sum=recalculate_sum, editable_equations=editable_equations,
+                                           apply_picture_edits=apply_picture_edits,
+                                           preserve_linked_textboxes=preserve_linked_textboxes)
             result["semantic_comparison"] = comparison
             if comparison["equal"]:
                 checks["source_docx_semantics"] = True
@@ -494,7 +499,105 @@ def verify_hwpx(path, *, source_docx=None, template_hwpx=None, allow_legacy_fixt
     return result
 
 
-def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
+def _annotation_uint(value):
+    if value is not None and re.fullmatch(r"[0-9]{1,10}", value):
+        number = int(value)
+        if number <= 0xFFFFFFFF:
+            return number
+    return None
+
+
+def _annotation_parameters(field, kind):
+    string_names = {
+        "HYPERLINK": ("Command", "Path", "Category", "TargetType", "DocOpenType"),
+        "MEMO": ("Command", "ID", "Author", "MemoShapeIDRef", "CreateDateTime"),
+    }
+    required = {name: "stringParam" for name in string_names[kind]}
+    required["Prop"] = "integerParam"
+    if kind == "MEMO":
+        required["Number"] = "integerParam"
+    parameters = field.findall(_q(HP, "parameters"))
+    if len(parameters) != 1 or (_annotation_uint(parameters[0].get("cnt")), len(parameters[0])) != (
+            len(required), len(required)):
+        raise ValueError("Invalid HWPX %s parameter count" % kind)
+    values = {}
+    for node in parameters[0]:
+        name = node.get("name")
+        if (name in values or name not in required or node.tag != _q(HP, required[name])
+                or len(node) or set(node.attrib) != {"name"}):
+            raise ValueError("Invalid or duplicate HWPX %s parameter: %s" % (kind, name))
+        values[name] = node.text or ""
+    if _annotation_uint(values["Prop"]) is None:
+        raise ValueError("Invalid HWPX %s Prop parameter" % kind)
+    return values
+
+
+def _expected_picture_settings(item):
+    """Derive integer crop coordinates independently from the source fractions."""
+    from fractions import Fraction
+    angle, horizontal, vertical, edges = item['picture_settings']
+    width, height = ((item[key] + 63) // 127 for key in ('width', 'height'))
+    def axis(size, first, last):
+        full = round(Fraction(size * 100000, 100000 - first - last))
+        return full, round(Fraction(full * first, 100000)), full - round(Fraction(full * last, 100000))
+    return (angle, horizontal, vertical, width, height,
+            axis(width, edges[0], edges[2]), axis(height, edges[1], edges[3]))
+
+
+def _actual_picture_settings(pic):
+    def attrs(tag, *keys):
+        nodes = pic.findall(_q(HP, tag))
+        if len(nodes) != 1:
+            raise ValueError("Missing or ambiguous picture " + tag)
+        return tuple(int(nodes[0].attrib[k]) for k in keys)
+    angle, = attrs('rotationInfo', 'angle')
+    horizontal, vertical = attrs('flip', 'horizontal', 'vertical')
+    width, height = attrs('sz', 'width', 'height')
+    inline, = attrs('pos', 'treatAsChar')
+    if inline or angle or horizontal or vertical:
+        from math import cos, isclose, radians, sin
+
+        w, h = attrs('curSz', 'width', 'height')
+        if min(w, h) <= 0 or attrs('orgSz', 'width', 'height') != (w, h):
+            raise ValueError('Incorrect unrotated picture size')
+        if horizontal not in (0, 1) or vertical not in (0, 1):
+            raise ValueError('Invalid picture flip flags')
+        rendering = pic.findall(_q(HP, 'renderingInfo'))
+        core = 'http://www.hancom.co.kr/hwpml/2011/core'
+        if len(rendering) != 1 or [node.tag for node in rendering[0]] != [
+                _q(core, name) for name in ('transMatrix', 'scaMatrix', 'rotMatrix')]:
+            raise ValueError('Missing or ambiguous picture matrices')
+        translation, scale, rotation = [tuple(float(node.attrib['e%d' % i]) for i in range(1, 7))
+                                        for node in rendering[0]]
+        if any(matrix != (1, 0, 0, 0, 1, 0) for matrix in (translation, scale)):
+            raise ValueError('Incorrect picture translation or scale matrix')
+        angle %= 360
+        if angle % 90:
+            cosine, sine = cos(radians(angle)), sin(radians(angle))
+        else:
+            cosine, sine = ((1, 0), (0, 1), (-1, 0), (0, -1))[angle // 90]
+
+        # Transform the actual corners and independently normalize their bounds.
+        corners = ((0, 0), (w, 0), (0, h), (w, h))
+        xs, ys = zip(*((x*cosine - y*sine, x*sine + y*cosine) for x, y in
+                       ((w-x if horizontal else x, h-y if vertical else y) for x, y in corners)))
+        left, top = min(xs), min(ys)
+        if (width, height) != (round(max(xs)-left), round(max(ys)-top)):
+            raise ValueError('Wrong rotated picture bounds')
+        a, b, tx, c, d, ty = rotation
+        tolerance = max(1e-7, max(w, h)*1e-14) if angle % 90 else 0
+        for (x, y), u, v in zip(corners, xs, ys):
+            if (not isclose(a*x + b*y + tx, u-left, rel_tol=0, abs_tol=tolerance)
+                    or not isclose(c*x + d*y + ty, v-top, rel_tol=0, abs_tol=tolerance)):
+                raise ValueError('Incorrect picture rotation matrix')
+        width, height = w, h
+    dw, dh = attrs('imgDim', 'dimwidth', 'dimheight')
+    left, top, right, bottom = attrs('imgClip', 'left', 'top', 'right', 'bottom')
+    return angle % 360, horizontal, vertical, width, height, (dw, left, right), (dh, top, bottom)
+
+
+def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=(), recalculate_sum=False, editable_equations=False,
+                      apply_picture_edits=False, preserve_linked_textboxes=False):
     """Compare ordered stories, paragraph content and table ownership.
 
     DOCX input is projected through its package reader; HWPX is traversed
@@ -505,12 +608,38 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
     import io
     import json
     from PIL import Image
+    if __package__:
+        from .hwpx_editable_math import object_structure, structure
+    else:
+        from hwpx_editable_math import object_structure, structure
     try:
         from .docx_source import read_docx, q as wq, val as wval
+        from .hyperlinks import command_target, external_uri
+        from .hwpx_rt_formatting import HYPERLINK_FIELD_ID
+        from .hwpx_rt_notes import MEMO_FIELD_ID, MEMO_SHAPE_DEFAULT, memo_author
     except ImportError:
         from docx_source import read_docx, q as wq, val as wval
+        from hyperlinks import command_target, external_uri
+        from hwpx_rt_formatting import HYPERLINK_FIELD_ID
+        from hwpx_rt_notes import MEMO_FIELD_ID, MEMO_SHAPE_DEFAULT, memo_author
 
-    source = read_docx(docx_path)
+    if __package__:
+        from .hwpx_charts import series_signature
+        from .hwpx_rt_charts import OOXML_CHART_NS
+    else:
+        from hwpx_charts import series_signature
+        from hwpx_rt_charts import OOXML_CHART_NS
+
+    source = read_docx(docx_path, annotations=True, inline_charts=True,
+                       recalculate_sum=recalculate_sum, editable_equations=editable_equations,
+                       apply_picture_edits=apply_picture_edits)
+    if apply_picture_edits:
+        # Apply the Word anchor eligibility rules to the source projection.
+        # HWPX positions are read independently from the published package.
+        if __package__:
+            from .hwpx_writer import _anchor_layout
+        else:
+            from hwpx_writer import _anchor_layout
     budget = ConversionBudget(BudgetLimits())
     table_counts = [0, 0]
     active_notes = set()
@@ -549,7 +678,7 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
     skipped_image_parts = set(skipped_image_parts)
     skipped_verified = set()
 
-    def source_p(block):
+    def source_p(block, in_table):
         ppr = block.get("pPr")
         before = ppr.find(wq("w:pageBreakBefore")) if ppr is not None else None
         pieces = [["page" if on(before) else None, []]]
@@ -560,14 +689,28 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                 value = item.get("value")
                 if kind == "text":
                     add(pieces[-1][1], "text", item.get("text", ""))
+                elif kind == "equation":
+                    add(pieces[-1][1], "equation", structure(item["omml"]))
+                elif kind == "chart":
+                    add(pieces[-1][1], "chart", (round(item["width"] / 127), round(item["height"] / 127),
+                                                series_signature(source["charts"][item["part"]])))
                 elif kind == "tab":
                     add(pieces[-1][1], "tab")
                 elif kind == "br" and value in ("page", "column"):
                     pieces.append([value, []])
                 elif kind == "br" and value in (None, "textWrapping"):
                     add(pieces[-1][1], "lineBreak")
-                elif kind == "page":
-                    add(pieces[-1][1], "PAGE")
+                elif kind in ("page", "numpages"):
+                    add(pieces[-1][1], kind.upper())
+                elif kind in ("link_start", "link_end"):
+                    add(pieces[-1][1], kind, item.get("url") if kind == "link_start" else None)
+                elif kind == "memo_start":
+                    ident = item["id"]
+                    memo = source["comments"][ident]
+                    add(pieces[-1][1], kind, (ident, memo_author(memo["author"]), memo["date"] or "",
+                                             source_blocks(memo["blocks"], in_table)))
+                elif kind == "memo_end":
+                    add(pieces[-1][1], kind, item["id"])
                 elif kind in ("footnote", "endnote"):
                     ident = str(item.get("id"))
                     notes = source.get(kind + "s", {})
@@ -578,7 +721,7 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                         raise ValueError("Cyclic DOCX note reference: %s %s" % key)
                     active_notes.add(key)
                     try:
-                        note_blocks = source_blocks(notes[ident])
+                        note_blocks = source_blocks(notes[ident], in_table)
                     finally:
                         active_notes.remove(key)
                     add(pieces[-1][1], kind, (ident, note_blocks))
@@ -601,7 +744,18 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                             continue
                         raise ValueError('Skipped vector image is rasterizable: ' + str(part))
                     direct = data.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff'))
-                    add(pieces[-1][1], "image", {"bytes" if direct else "pixels": digest(data) if direct else pixels(data)})
+                    value = {"bytes" if direct else "pixels": digest(data) if direct else pixels(data)}
+                    if "picture_settings" in item:
+                        settings = item["picture_settings"]
+                        value["settings"] = _expected_picture_settings(item)
+                        if item.get("anchored") and any(settings[:3]):
+                            try:
+                                layout = _anchor_layout(item.get("anchor_element"), in_table, picture=item)
+                            except (ValueError, TypeError, KeyError):
+                                value["anchor"] = None
+                            else:
+                                value["anchor"] = tuple({key: str(val) for key, val in fields.items()} for fields in layout)
+                    add(pieces[-1][1], "image", value)
                 else:
                     raise ValueError("Unsupported DOCX semantic run item: " + str(kind))
         return {"kind": "p", "pieces": pieces}
@@ -677,14 +831,14 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                     owner = active.get((col, span))
                     if owner is None:
                         raise ValueError("Invalid DOCX vertical merge continuation")
-                    continuation = source_blocks(cell.get("blocks", []))
+                    continuation = source_blocks(cell.get("blocks", []), True)
                     if any(b["kind"] != "p" or any(piece[0] or piece[1] for piece in b["pieces"]) for b in continuation):
                         raise ValueError("Nonempty DOCX vertical merge continuation")
                     owner["rs"] += 1; current[(col, span)] = owner
                 elif vm in (None, "restart"):
                     owner = {"r": ri, "c": col, "rs": 1, "cs": span,
                              "width": sum(widths[col:col + span]) * 5,
-                             "blocks": source_blocks(cell.get("blocks", []))}
+                             "blocks": source_blocks(cell.get("blocks", []), True)}
                     owners.append(owner)
                     if vm == "restart":
                         current[(col, span)] = owner
@@ -703,12 +857,12 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
             owner["height"] = sum(relevant) if all(v is not None for v in relevant) else None
         return {"kind": "table", "rows": len(rows), "cols": len(widths), "cells": owners}
 
-    def source_blocks(blocks):
+    def source_blocks(blocks, in_table=False):
         out = []
         for block in blocks:
             budget.check()
             if block.get("kind") == "p":
-                out.append(source_p(block))
+                out.append(source_p(block, in_table))
             elif block.get("kind") == "tbl":
                 out.append(source_table(block))
             else:
@@ -747,6 +901,22 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                 media[ident] = {"bytes": digest(data), "name": name}
                 del data
 
+        def chart_token(switch):
+            if (len(switch) != 1 or switch[0].tag != _q(HP, "case")
+                    or switch[0].get(_q(HP, "required-namespace")) != OOXML_CHART_NS
+                    or len(switch[0]) != 1 or switch[0][0].tag != _q(HP, "chart")):
+                raise ValueError("Unsupported HWPX chart switch")
+            chart = switch[0][0]
+            part = chart.get("chartIDRef", "")
+            size = chart.find(_q(HP, "sz"))
+            pos = chart.find(_q(HP, "pos"))
+            if (not re.fullmatch(r"Chart/chart[0-9]+\.xml", part) or part not in names
+                    or size is None or pos is None or pos.get("treatAsChar") != "1"):
+                raise ValueError("Invalid inline HWPX chart")
+            data = xml(part)
+            return (int(size.get("width", "0")), int(size.get("height", "0")),
+                    series_signature(etree.tostring(data)))
+
         def hwp_text(node, tokens):
             add(tokens, "text", node.text or "")
             for child in node:
@@ -758,12 +928,67 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                     raise ValueError("Unsupported HWPX text child: " + str(child.tag))
                 add(tokens, "text", child.tail or "")
 
+        annotation_types = {"HYPERLINK": HYPERLINK_FIELD_ID, "MEMO": MEMO_FIELD_ID}
+        memo_shapes = {_annotation_uint(MEMO_SHAPE_DEFAULT)}
+        header = xml("Contents/header.xml")
+        for memo_shape in header.iter(_q(HH, "memoPr")):
+            ident = _annotation_uint(memo_shape.get("id"))
+            if ident is not None:
+                memo_shapes.add(ident)
+        fields = {}
+        closed_fields = set()
+
+        thread_marker = False
+
         def hwp_control(ctrl, tokens):
+            nonlocal thread_marker
             for node in ctrl:
                 if node.tag in (_q(HP, "colPr"), _q(HP, "header"), _q(HP, "footer")):
                     continue
-                if node.tag == _q(HP, "autoNum") and node.get("numType") == "PAGE":
-                    add(tokens, "PAGE")
+                if node.tag == _q(HP, "autoNum") and node.get("numType") in ("PAGE", "TOTAL_PAGE"):
+                    add(tokens, "PAGE" if node.get("numType") == "PAGE" else "NUMPAGES")
+                elif node.tag == _q(HP, "fieldBegin"):
+                    kind = node.get("type")
+                    ident = _annotation_uint(node.get("id"))
+                    if ident is None or ident in fields or kind not in annotation_types:
+                        raise ValueError("Unknown or duplicate HWPX annotation field")
+                    if node.get("fieldid") != annotation_types[kind]:
+                        raise ValueError("Invalid HWPX annotation field type ID")
+                    fields[ident] = kind
+                    if kind == "MEMO" and node.get("metaTag", "").startswith("hwp-free:comment-threads:v1:"):
+                        thread_marker = True
+                    values = _annotation_parameters(node, kind)
+                    if kind == "HYPERLINK":
+                        command = re.fullmatch(r"((?:\\[;:\\]|[^;\\])+);1;0;0;", values["Command"])
+                        url = values["Path"]
+                        if (not command or command_target(command[1]) != url or external_uri(url) != url
+                                or values["Category"] != "HWPHYPERLINK_TYPE_URL"
+                                or values["TargetType"] != "HWPHYPERLINK_TARGET_BOOKMARK"
+                                or values["DocOpenType"] != "HWPHYPERLINK_JUMP_CURRENTTAB"):
+                            raise ValueError("Invalid HWPX hyperlink destination parameters")
+                        add(tokens, "link_start", (ident, url))
+                    else:
+                        sublists = node.findall(_q(HP, "subList"))
+                        shape = values["MemoShapeIDRef"]
+                        if _annotation_uint(shape) not in memo_shapes:
+                            raise ValueError("Invalid HWPX MemoShapeIDRef")
+                        command = values["Command"].split("/")
+                        if (len(command) != 7 or command[:3] != ["MEMO", shape, "1"]
+                                or any(_annotation_uint(num) is None for num in command[3:5])
+                                or command[5:] != [values["Author"], "\\;;"]):
+                            raise ValueError("Invalid HWPX memo command")
+                        if (len(sublists) != 1 or not values["ID"]
+                                or _annotation_uint(values["Number"]) is None):
+                            raise ValueError("Invalid HWPX memo metadata or body")
+                        add(tokens, "memo_start",
+                            (ident, values["Author"], values["CreateDateTime"], hwp_blocks(sublists[0])))
+                elif node.tag == _q(HP, "fieldEnd"):
+                    ident = _annotation_uint(node.get("beginIDRef"))
+                    if (ident not in fields or ident in closed_fields
+                            or node.get("fieldid") != annotation_types[fields[ident]]):
+                        raise ValueError("Unmatched HWPX annotation field end in section")
+                    closed_fields.add(ident)
+                    add(tokens, "link_end" if fields[ident] == "HYPERLINK" else "memo_end", ident)
                 elif node.tag in (_q(HP, "footNote"), _q(HP, "endNote")):
                     sub = node.find(_q(HP, "subList"))
                     if sub is None:
@@ -809,12 +1034,27 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                         hwp_text(child, tokens)
                     elif child.tag == _q(HP, "ctrl"):
                         hwp_control(child, tokens)
+                    elif child.tag == _q(HP, "switch"):
+                        add(tokens, "chart", chart_token(child))
+                    elif editable_equations and child.tag == _q(HP, "equation"):
+                        add(tokens, "equation", object_structure(child))
                     elif child.tag == _q(HP, "pic"):
                         image = child.find(_q("http://www.hancom.co.kr/hwpml/2011/core", "img"))
                         ident = image.get("binaryItemIDRef") if image is not None else None
                         if ident not in media:
                             raise ValueError("Missing HWPX image reference")
-                        add(tokens, "image", {"bytes": media[ident]["bytes"], "id": ident})
+                        value = {"bytes": media[ident]["bytes"], "id": ident}
+                        if apply_picture_edits:
+                            value["settings"] = _actual_picture_settings(child)
+                            positions = child.findall(_q(HP, "pos"))
+                            if len(positions) != 1:
+                                raise ValueError("Missing or ambiguous picture position")
+                            if positions[0].get("treatAsChar") != "1":
+                                margins = child.findall(_q(HP, "outMargin"))
+                                if len(margins) != 1:
+                                    raise ValueError("Missing or ambiguous picture wrap distances")
+                                value["anchor"] = tuple(dict(node.attrib) for node in (child, positions[0], margins[0]))
+                        add(tokens, "image", value)
                     elif child.tag == _q(HP, "tbl"):
                         tables.append(hwp_table(child))
                     elif child.tag != _q(HP, "secPr"):
@@ -854,7 +1094,13 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
             return result
 
         roots = [xml(p) for p in section_paths]
-        actual = [{"blocks": hwp_blocks(root), **stories(root)} for root in roots]
+        actual = []
+        for root in roots:
+            fields.clear()
+            closed_fields.clear()
+            actual.append({"blocks": hwp_blocks(root), **stories(root)})
+            if fields.keys() != closed_fields:
+                raise ValueError("Unclosed HWPX annotation field in section")
         expected = []
         for section in source["sections"]:
             sect = section.get("sectPr")
@@ -897,6 +1143,10 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
                 pixel_cache[ident] = pixels(package.read(media[ident]['name']))
         return pixel_cache[ident]
 
+    link_stack = []
+    memo_ids = {}
+    thread_fields = {}
+
     def compare_tokens(a, b, path):
         if len(a) != len(b):
             fail(path, "content token count differs (%d vs %d)" % (len(a), len(b)))
@@ -904,11 +1154,41 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
             p = "%s/token[%d]" % (path, i)
             if x[0] != y[0]:
                 fail(p, "token types differ (%s vs %s)" % (x[0], y[0]))
+            elif x[0] == "link_start":
+                ident, url = y[1]
+                if x[1] != url:
+                    fail(p, "hyperlink target differs")
+                link_stack.append(ident)
+            elif x[0] == "link_end":
+                if not link_stack or link_stack.pop() != y[1]:
+                    fail(p, "hyperlink range differs")
+            elif x[0] == "memo_start":
+                source_id, author, date, blocks = x[1]
+                target_id, target_author, target_date, target_blocks = y[1]
+                memo_ids[source_id] = target_id
+                thread_fields[source_id] = target_id
+                if (author, date) != (target_author, target_date):
+                    fail(p, "memo author or date differs")
+                compare_blocks(blocks, target_blocks, p + "/memo")
+            elif x[0] == "memo_end":
+                if memo_ids.pop(x[1], None) != y[1]:
+                    fail(p, "memo range differs")
             elif x[0] in ("footnote", "endnote"):
                 if x[1][0] != y[1][0]:
                     fail(p, "note reference IDs differ")
                 compare_blocks(x[1][1], y[1][1], p + "/note")
             elif x[0] == 'image':
+                if 'settings' in x[1] and x[1]['settings'] != y[1].get('settings'):
+                    fail(p, 'image size, rotation, flip or crop differs')
+                if 'anchor' in x[1]:
+                    expected, actual = x[1]['anchor'], y[1].get('anchor')
+                    if actual is None:
+                        matches = expected is None
+                    else:
+                        matches = expected is not None and all(
+                            got.get(key) == val for wanted, got in zip(expected, actual) for key, val in wanted.items())
+                    if not matches:
+                        fail(p, 'floating picture position or layout differs')
                 if 'bytes' in x[1]:
                     if x[1]['bytes'] != y[1]['bytes']:
                         fail(p, 'image bytes differ')
@@ -997,16 +1277,51 @@ def _semantic_compare(hwpx_path, docx_path, *, skipped_image_parts=()):
 
     def projection_hash(value):
         return digest(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if recalculate_sum:
+        if __package__:
+            from .word_sum_bindings import read as read_sums, source_rules
+        else:
+            from word_sum_bindings import read as read_sums, source_rules
+        try:
+            with ZipFile(hwpx_path) as package:
+                binding = read_sums(package)
+                if (binding[0] if binding else None) != source_rules(source):
+                    fail("sum", "Word SUM metadata differs")
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError, etree.XMLSyntaxError):
+            fail("sum", "Invalid or stale Word SUM metadata")
+    if __package__:
+        from .linked_textboxes import matches_source
+    else:
+        from linked_textboxes import matches_source
+    try:
+        with ZipFile(hwpx_path) as package:
+            if not matches_source(package, section_paths, docx_path, required=preserve_linked_textboxes):
+                fail("linked_textboxes", "Word text box linkage or placement differs")
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError, etree.XMLSyntaxError):
+        fail("linked_textboxes", "Invalid or stale linked text box metadata")
+    if thread_marker or "META-INF/hwp-free-comment-threads-v1.json" in names:
+        if __package__:
+            from .comment_threads import read_records, source_records
+        else:
+            from comment_threads import read_records, source_records
+        try:
+            with ZipFile(hwpx_path) as package:
+                if read_records(package) != source_records(docx_path, thread_fields):
+                    fail("annotations", "Word comment thread metadata differs")
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError, etree.XMLSyntaxError):
+            fail("annotations", "Invalid or stale Word comment thread metadata")
+    if link_stack or memo_ids:
+        fail("annotations", "Unmatched hyperlink or memo range")
     if skipped_image_parts != skipped_verified:
         fail('images', 'Skipped image list contains unverified or unused parts')
     equal = not differences
-    return {"scope": "section bodies and per-section header/footer stories, notes, PAGE fields, images and table cells (subject to lossy_features)",
+    return {"scope": "section bodies and per-section header/footer stories, notes, PAGE and NUMPAGES fields, hyperlinks, memos, images and table cells (subject to lossy_features)",
             "lossy_features": lossy_features,
             "source_degradations": [d for d in source.get("diagnostics", [])
-                                    if d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped")],
+                                    if d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped", "word_sum")],
             "equal": equal, "text_equal": equal and not lossy_features,
             "full_text_fidelity": equal and not lossy_features and not any(
-                d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped")
+                d.get("kind") in ("degraded_word_feature", "unsupported_word_object_skipped", "word_sum")
                 for d in source.get("diagnostics", [])),
             "table_count_equal": table_counts[0] == table_counts[1],
             "docx_table_count": table_counts[0], "hwpx_table_count": table_counts[1],

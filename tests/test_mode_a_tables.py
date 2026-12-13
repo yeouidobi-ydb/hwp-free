@@ -187,6 +187,23 @@ class ForwardSymmetry(unittest.TestCase):
             document = ET.fromstring(z.read('word/document.xml'))
         return section.find('.//' + h('tbl')), document.find('.//' + w('tbl'))
 
+    def test_word_full_width_grid_includes_outer_cell_padding(self):
+        # The fixture section has 11906 - 2*1440 = 9026 twips of body text.
+        margins = ('<w:tblCellMar><w:left w:w="108" w:type="dxa"/>'
+                   '<w:right w:w="108" w:type="dxa"/></w:tblCellMar>')
+        override = '<w:tcMar><w:right w:w="0" w:type="dxa"/></w:tcMar>'
+        for name, width, props, cells, expected in (
+                ('full', 4621, margins, {}, 4621),
+                ('wider', 4622, margins, {}, 4513),
+                ('plain', 4621, '', {}, 4513),
+                ('override', 4621, margins, {(1, 1): override}, 4513),
+                ('offset', 4621, margins + '<w:tblInd w:type="dxa" w:w="60"/>', {}, 4513)):
+            with self.subTest(name):
+                _, back = self.round_trip(name, table_xml(width=width, tbl_pr=props, cell_pr=cells))
+                self.assertEqual([int(col.get(w('w'))) for col in back.find(w('tblGrid'))], [expected] * 2)
+                self.assertEqual(int(back.find(w('tblPr') + '/' + w('tblW')).get(w('w'))), 2 * expected)
+                self.assertEqual([int(tc.get(w('w'))) for tc in back.iter(w('tcW'))], [expected] * 4)
+
     def test_cant_split_round_trip(self):
         tbl, back = self.round_trip('cant', table_xml(row_pr={0: '<w:cantSplit/>', 1: '<w:cantSplit/>'}))
         self.assertEqual(tbl.get('pageBreak'), WT.CANT_SPLIT_PAGE_BREAK)

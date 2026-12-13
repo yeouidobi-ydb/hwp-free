@@ -1,7 +1,6 @@
 """Format dispatch, atomic document publication and physical page packs."""
 from __future__ import annotations
 
-import errno
 import json
 import os
 from pathlib import Path
@@ -11,9 +10,11 @@ from zipfile import ZipFile
 
 if __package__:
     from .aiview import proto_aiview as view
+    from .filesystem import publish_exclusive, same_path, unsupported_link, within_path
     from .hwpx_xml import digest
 else:
     from aiview import proto_aiview as view
+    from filesystem import publish_exclusive, same_path, unsupported_link, within_path
     from hwpx_xml import digest
 
 
@@ -50,34 +51,67 @@ def engine_for(kind):
     return convert_to_docx
 
 
+def quarantine_artifact(path):
+    """Move an entry to a private sibling before inspecting or removing it."""
+    path = Path(path)
+    folder = Path(tempfile.mkdtemp(dir=path.parent, prefix=".rollback_"))
+    moved = folder / "artifact"
+    try:
+        path.rename(moved)
+    except FileNotFoundError:
+        folder.rmdir()
+        return None
+    except OSError:
+        folder.rmdir()
+        raise
+    return moved
+
+
 def publish(path, target, overwrite):
+    """Publish a file and return the file identity for an owning rollback."""
+    identity = os.stat(path)
     if overwrite:
         os.replace(path, target)
-        return
+        return identity
+    if target.suffix.lower() == ".hwpx":
+        publish_exclusive(path, target)
+        return identity
     try:
         os.link(path, target)
-        return
-    except FileExistsError:
-        raise
+        return identity
     except OSError as exc:
-        unsupported = {errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}
-        if exc.errno not in unsupported and getattr(exc, "winerror", None) not in (1, 17, 50):
+        if not unsupported_link(exc):
             raise
-    with open(path, "rb") as original:
-        output = open(target, "xb")
-        try:
-            with output:
-                shutil.copyfileobj(original, output)
-        except BaseException:
-            os.unlink(target)
-            raise
+    created = None
+    try:
+        with open(path, "rb") as original, open(target, "xb") as output:
+            created = os.fstat(output.fileno())
+            shutil.copyfileobj(original, output)
+    except BaseException as failure:
+        if created is not None:
+            moved = quarantine_artifact(target)
+            if moved is not None:
+                if not os.path.samestat(moved.lstat(), created):
+                    try:
+                        if moved.is_symlink():
+                            os.symlink(os.readlink(moved), target, target_is_directory=moved.is_dir())
+                        elif moved.is_file():
+                            publish(moved, target, False)
+                        else:
+                            raise OSError("A different directory occupies the failed publication target")
+                    except OSError as conflict:
+                        raise OSError(f"{failure}. Conflicting output preserved at: {moved}") from conflict
+                shutil.rmtree(moved.parent)
+        raise
+    return created
 
 def convert(src,dest,overwrite=False,**options):
-    src=Path(src).resolve(strict=True);dest=Path(dest).resolve();kind=detect(src)
-    if src==dest:
+    src=Path(src).resolve(strict=True);dest=Path(dest);kind=detect(src)
+    dest=dest.resolve() if overwrite else dest.parent.resolve()/dest.name
+    if same_path(src, dest):
         if kind!="docx":raise ValueError("Input and output coincide")
         return {"format":kind,"input_path":str(src),"output_path":str(dest),"input_sha256":digest(src),"output_sha256":digest(src),"issues":[]}
-    if dest.exists() and not overwrite:raise FileExistsError(dest)
+    if (dest.exists() or dest.is_symlink()) and not overwrite:raise FileExistsError(dest)
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent,prefix=".convert_") as temp:
         local=Path(temp)/"out.docx"
@@ -85,6 +119,7 @@ def convert(src,dest,overwrite=False,**options):
             shutil.copyfile(src,local);sha=digest(local)
             report={"format":kind,"input_path":str(src),"input_sha256":sha,"output_sha256":sha,"issues":[]}
         else:report=engine_for(kind)(src,local,**options)
+        if same_path(src, dest):raise ValueError("Input and output coincide")
         publish(local,dest,overwrite)
     report["output_path"]=str(dest)
     return report
@@ -108,11 +143,11 @@ class VerificationError(ValueError):
 def create_pack(src,out,engine="auto",dpi=150,overwrite=False,source_report=None,verify_callback=None,published_path=None):
     src=Path(src).resolve(strict=True);out=Path(out).resolve()
     if dpi<72 or dpi>600:raise ValueError("DPI must be between 72 and 600")
+    if within_path(src, out):raise ValueError("Replacing this pack would remove its input")
     if out.exists():
         if not overwrite:raise FileExistsError(out)
         if not out.is_dir() or not (out/"manifest.json").is_file() or not json.loads((out/"manifest.json").read_text("utf8")).get("schema","").startswith("ai-pack/"):
             raise ValueError("Existing directory is not an AI pack: "+str(out))
-        if src.is_relative_to(out):raise ValueError("Replacing this pack would remove its input")
     out.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent,prefix=".aipack_") as scratch:
         folder=Path(scratch)/"pack";folder.mkdir()
@@ -131,6 +166,7 @@ def create_pack(src,out,engine="auto",dpi=150,overwrite=False,source_report=None
         if verification is not None and not verification.get("ok", False):
             raise VerificationError(verification)
         backup=Path(scratch)/"previous"
+        if within_path(src, out):raise ValueError("Replacing this pack would remove its input")
         if out.exists():
             if not overwrite:raise FileExistsError(out)
             out.rename(backup)

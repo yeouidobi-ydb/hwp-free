@@ -10,13 +10,15 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from .docx_source import read_docx
+    from .docx_source import read_docx, image_orientation
+    from .filesystem import same_path
     from .hwpx_package import HWPXPackage, minimal_section, publish_hwpx, qn
     from .hwpx_write_styles import StylePool, paragraph_run
     from .hwpx_write_tables import write_table
     from .verify_hwpx import verify_hwpx
 else:
-    from docx_source import read_docx
+    from docx_source import read_docx, image_orientation
+    from filesystem import same_path
     from hwpx_package import HWPXPackage, minimal_section, publish_hwpx, qn
     from hwpx_write_styles import StylePool, paragraph_run
     from hwpx_write_tables import write_table
@@ -65,10 +67,11 @@ def _wp(name):
     return '{%s}%s' % (WP, name)
 
 
-def _anchor_position(anchor, axis):
-    node = anchor.find(_wp('position' + axis))
-    if node is None:
-        raise ValueError('Floating image has no position' + axis)
+def _anchor_position(anchor, axis, extent_change=0, *, oriented=False):
+    positions = anchor.findall(_wp('position' + axis))
+    if not positions or (oriented and len(positions) != 1):
+        raise ValueError('Missing or ambiguous floating image position' + axis)
+    node = positions[0]
     relatives = {'page': 'PAPER', 'margin': 'PAGE'}
     relatives.update({'column': 'COLUMN'} if axis == 'H' else {'paragraph': 'PARA'})
     relative = node.get('relativeFrom')
@@ -77,9 +80,12 @@ def _anchor_position(anchor, axis):
     offsets, aligns = node.findall(_wp('posOffset')), node.findall(_wp('align'))
     if len(offsets) + len(aligns) != 1 or len(node) != 1:
         raise ValueError('Floating image position%s must have one offset or alignment' % axis)
+    if oriented and (relative not in ('page', 'margin') or not offsets):
+        raise ValueError('Rotated or flipped floating pictures require page or margin offsets')
     if offsets:
         try:
-            offset = _round_div(int(offsets[0].text), 127)
+            # Word positions the unrotated frame. HWPX positions the rendered box.
+            offset = _round_div(2 * int(offsets[0].text) + extent_change, 254)
         except (TypeError, ValueError) as exc:
             raise ValueError('Invalid floating image position%s offset' % axis) from exc
         if not -(2**31) <= offset < 2**31:
@@ -94,7 +100,7 @@ def _anchor_position(anchor, axis):
     return relatives[relative], align, offset
 
 
-def _anchor_layout(anchor, in_table):
+def _anchor_layout(anchor, in_table, *, picture=None):
     if anchor is None or anchor.tag != _wp('anchor'):
         raise ValueError('Floating image has no anchor metadata')
     allowed = {_wp(name) for name in ('simplePos', 'positionH', 'positionV', 'extent', 'effectExtent',
@@ -120,17 +126,31 @@ def _anchor_layout(anchor, in_table):
     crop = anchor.find('.//{%s}srcRect' % A)
     if crop is not None and any(v not in ('0', '0%', '') for v in crop.attrib.values()):
         raise ValueError('Cropped floating images are not supported')
-    for transform in anchor.findall('.//{%s}xfrm' % A):
-        if int(transform.get('rot', '0')) or transform.get('flipH', '0') in ('1', 'true') or transform.get('flipV', '0') in ('1', 'true'):
-            raise ValueError('Rotated or flipped floating images are not supported')
-    hrel, halign, hoffset = _anchor_position(anchor, 'H')
-    vrel, valign, voffset = _anchor_position(anchor, 'V')
+    oriented = [transform for transform in anchor.findall('.//{%s}xfrm' % A)
+                if any(image_orientation(transform))]
+    extent_change = 0
     wraps = [child for child in anchor if child.tag in {_wp(x) for x in ('wrapNone', 'wrapSquare', 'wrapTopAndBottom', 'wrapTight', 'wrapThrough')}]
     if len(wraps) != 1:
         raise ValueError('Floating image must have exactly one wrap mode')
     wrap = wraps[0]
     mode = wrap.tag.rsplit('}', 1)[-1]
     behind = flag('behindDoc', '0')
+    if oriented:
+        settings = picture.get('picture_settings') if picture is not None else None
+        if len(oriented) != 1 or settings is None or settings[0] % 90:
+            raise ValueError('Floating picture orientation requires an explicit right-angle rotation or flip')
+        if in_table or mode != 'wrapNone':
+            raise ValueError('Rotated or flipped floating pictures require an anchor outside tables without text wrapping')
+        transform = oriented[0]
+        offset, extent = (transform.find('{%s}%s' % (A, name)) for name in ('off', 'ext'))
+        width, height = picture['width'], picture['height']
+        if (len(transform) != 2 or offset is None or any(int(offset.attrib[key]) for key in ('x', 'y'))
+                or extent is None or tuple(int(extent.attrib[key]) for key in ('cx', 'cy')) != (width, height)):
+            raise ValueError('Floating picture transform does not match its frame')
+        if settings[0] % 180:
+            extent_change = width - height
+    hrel, halign, hoffset = _anchor_position(anchor, 'H', extent_change, oriented=bool(oriented))
+    vrel, valign, voffset = _anchor_position(anchor, 'V', -extent_change, oriented=bool(oriented))
     if mode == 'wrapNone':
         text_wrap = 'BEHIND_TEXT' if behind else 'IN_FRONT_OF_TEXT'
         text_flow = 'BOTH_SIDES'
@@ -179,6 +199,42 @@ class _Writer:
         self.open_links = []
         self.open_memos = {}
         self.memo_number = 0
+        self.memo_fields = {}
+
+    def _header_clearance(self, section):
+        """Estimate occupied twips for inline header frames that Word auto-expands."""
+        needed = 0
+        mapping = section.get('headers') or {}
+        types = ('default', 'even') if section.get('even_and_odd_headers') else ('default',)
+        for typ in types:
+            blocks = self.doc.get('stories', {}).get(mapping.get(typ), [])
+            if not any(item.get('header_frame_height') for block in blocks
+                       for run in block.get('runs', []) for item in run.get('items', [])):
+                continue
+            total = 0
+            for block in blocks:
+                if block.get('kind') != 'p':
+                    continue
+                props = block.get('pPr')
+                spacing = props.find(_w('spacing')) if props is not None else None
+                # Count blank lines and budget 20% for inline baseline leading.
+                height, lines = 200, 1
+                for run in block.get('runs', []):
+                    rpr = run.get('rPr')
+                    if rpr is not None:
+                        height = max(height, 10 * _int(rpr.find(_w('sz')), 'val', 20))
+                    for item in run.get('items', []):
+                        if item.get('kind') == 'br':
+                            lines += 1
+                        if not item.get('anchored'):
+                            emu = max(item.get('header_frame_height', 0), item.get('height', 0))
+                            height = max(height, _round_div(emu, 635))
+                line = _int(spacing, 'line', 240)
+                extent = (height * max(line, 240) // 240 if _attr(spacing, 'lineRule', 'auto') == 'auto'
+                          else max(height, line))
+                total += lines * (extent * 6 // 5) + _int(spacing, 'before') + _int(spacing, 'after')
+            needed = max(needed, total)
+        return needed
 
     def _section_properties(self, section):
         skeleton = ET.fromstring(minimal_section())
@@ -210,6 +266,14 @@ class _Writer:
                 footer = _int(margins, 'footer', 720)
                 if min(top, bottom, header, footer, top-header, bottom-footer) < 0:
                     raise ValueError('Unsupported negative or overlapping page margins')
+                clearance = self._header_clearance(section)
+                if clearance > top - header:
+                    page_height = int(page.get('width' if page.get('landscape') == 'NARROWLY' else 'height'))
+                    if 5 * (header + clearance + bottom) >= page_height:
+                        raise ValueError('Inline header frames leave no usable page body')
+                    top = header + clearance
+                    self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'header_clearance',
+                                          'detail': 'Increased body top margin to fit inline header frames.'})
                 margin = page.find(qn('hp', 'margin'))
                 for key, value in {'top': header, 'header': top-header,
                                    'bottom': footer, 'footer': bottom-footer,
@@ -281,6 +345,13 @@ class _Writer:
 
     def _image(self, run, item):
         part = item.get('part')
+        anchor_layout = None
+        if item.get('anchored'):
+            try:
+                anchor_layout = _anchor_layout(item.get('anchor_element'), self.table_depth > 0, picture=item)
+            except (ValueError, TypeError, KeyError) as exc:
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'floating_image_layout',
+                                      'part': part, 'detail': str(exc), 'fallback': 'inline'})
         if part not in self.doc.get('media', {}):
             raise ValueError('Image resource is missing: %s' % part)
         if part not in self.image_ids:
@@ -328,8 +399,8 @@ class _Writer:
         height = _round_div(item.get('height', 0), 127)
         if width <= 0 or height <= 0:
             raise ValueError('Image has invalid display dimensions: %s' % part)
-        if item.get('anchored'):
-            layout, pos, margins = _anchor_layout(item.get('anchor_element'), self.table_depth > 0)
+        if anchor_layout is not None:
+            layout, pos, margins = anchor_layout
         else:
             layout = dict(zOrder=0, textWrap='TOP_AND_BOTTOM', textFlow='BOTH_SIDES', lock=0)
             pos = dict(treatAsChar=1, affectLSpacing=0, flowWithText=1, allowOverlap=0,
@@ -341,8 +412,9 @@ class _Writer:
         _child(pic, 'hp', 'offset', x=0, y=0)
         for name in ('orgSz', 'curSz'):
             _child(pic, 'hp', name, width=width, height=height)
-        _child(pic, 'hp', 'flip', horizontal=0, vertical=0)
-        _child(pic, 'hp', 'rotationInfo', angle=0, centerX=width//2, centerY=height//2, rotateimage=1)
+        angle, horizontal, vertical, crop = item.get('picture_settings', (0, 0, 0, (0, 0, 0, 0)))
+        _child(pic, 'hp', 'flip', horizontal=horizontal, vertical=vertical)
+        _child(pic, 'hp', 'rotationInfo', angle=angle, centerX=width//2, centerY=height//2, rotateimage=1)
         rendering = _child(pic, 'hp', 'renderingInfo')
         for name in ('transMatrix', 'scaMatrix', 'rotMatrix'):
             _child(rendering, 'hc', name, e1=1, e2=0, e3=0, e4=0, e5=1, e6=0)
@@ -352,11 +424,30 @@ class _Writer:
         _child(pic, 'hp', 'imgClip', left=0, right=width, top=0, bottom=height)
         _child(pic, 'hp', 'inMargin', left=0, right=0, top=0, bottom=0)
         _child(pic, 'hp', 'imgDim', dimwidth=width, dimheight=height)
+        if any(crop):
+            if __package__:
+                from .hwpx_rt_objects import apply_picture_crop, crop_rounding
+            else:
+                from hwpx_rt_objects import apply_picture_crop, crop_rounding
+            projected = apply_picture_crop(pic, crop, width, height)
+            if projected != crop:
+                self.warnings.append({'code': 'PICTURE_CROP_ROUNDED', 'unit': '0.001%',
+                                      'items': [crop_rounding(self.picture_id, crop, projected)],
+                                      'message': 'Crop edges were rounded to integer HWPX coordinates.'})
+        if angle or horizontal or vertical or any(crop):
+            self.warnings.append({'code': 'PICTURE_EDITS_DISPLAY_UNVERIFIED', 'picture': self.picture_id,
+                                  'message': 'Picture settings were written. Display in Hancom Office has not been verified.'})
         _child(pic, 'hc', 'img', binaryItemIDRef=self.image_ids[part], bright=0, contrast=0, effect='REAL_PIC', alpha=0)
         _child(pic, 'hp', 'effects')
         _child(pic, 'hp', 'sz', width=width, widthRelTo='ABSOLUTE', height=height, heightRelTo='ABSOLUTE', protect=0)
         _child(pic, 'hp', 'pos', **pos)
         _child(pic, 'hp', 'outMargin', **margins)
+        if angle or horizontal or vertical:
+            if __package__:
+                from .picture_matrix import set_geometry
+            else:
+                from picture_matrix import set_geometry
+            set_geometry(pic, (width, height), angle, horizontal, vertical)
 
     def _items(self, run, items):
         text = None
@@ -382,20 +473,20 @@ class _Writer:
                 if item.get('value', 'textWrapping') not in ('textWrapping', None):
                     raise ValueError('Unsupported break type: %s' % item.get('value'))
                 _child(ensure_text(), 'hp', 'lineBreak')
-            elif kind == 'page':
+            elif kind in ('page', 'numpages'):
                 text = None
                 ctrl = _child(run, 'hp', 'ctrl')
-                _child(ctrl, 'hp', 'autoNum', numType='PAGE')
+                _child(ctrl, 'hp', 'autoNum', numType='PAGE' if kind == 'page' else 'TOTAL_PAGE')
+            elif kind == 'equation':
+                if __package__:
+                    from .hwpx_editable_math import write_equation
+                else:
+                    from hwpx_editable_math import write_equation
+                text = None
+                self.picture_id += 1
+                write_equation(run, item, self.picture_id)
             elif kind == 'image':
                 text = None
-                if item.get('anchored'):
-                    try:
-                        _anchor_layout(item.get('anchor_element'), self.table_depth > 0)
-                    except (ValueError, TypeError) as exc:
-                        self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'floating_image_layout',
-                                              'part': item.get('part'), 'detail': str(exc),
-                                              'fallback': 'inline'})
-                        item = dict(item, anchored=False)
                 self._image(run, item)
             elif kind in ('footnote', 'endnote'):
                 text = None
@@ -443,9 +534,9 @@ class _Writer:
                                       'detail': 'comment body is missing or repeated'})
                 return
             if __package__:
-                from .hwpx_rt_notes import memo_ctrls
+                from .hwpx_rt_notes import memo_author, memo_ctrls
             else:
-                from hwpx_rt_notes import memo_ctrls
+                from hwpx_rt_notes import memo_author, memo_ctrls
             self.field_id += 1
             self.memo_number += 1
             try:
@@ -458,9 +549,17 @@ class _Writer:
                 return
             run.append(begin)
             self.open_memos[ident] = end
+            self.memo_fields[ident] = self.field_id
             if comment.get('done'):
                 self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment_done_state',
                                       'reason': 'MEMO_DONE_STATE_NOT_APPLIED', 'id': ident})
+            author = comment.get('author') or ''
+            if author != memo_author(author):
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment_author',
+                                      'detail': 'Author adjusted for HWPX memo command', 'id': ident})
+            if comment.get('initials'):
+                self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'comment_initials',
+                                      'detail': 'Word comment initials cannot be written', 'id': ident})
         elif kind == 'memo_end':
             end = self.open_memos.pop(str(item.get('id')), None)
             if end is not None:
@@ -531,6 +630,32 @@ class _Writer:
             _child(run, 'hp', 't')
         return para
 
+    def _flow_body_table(self, section, block, table):
+        # An inline table is an indivisible character in Hancom, even with
+        # pageBreak=CELL. Row minima can be tiny despite pages of cell
+        # content, so never infer whether a table fits from them.
+        page = section.find('./{*}p/{*}run/{*}secPr/{*}pagePr')
+        margin = page.find(qn('hp', 'margin'))
+        axis = 'width' if page.get('landscape') == 'NARROWLY' else 'height'
+        body = int(page.get(axis)) - sum(int(margin.get(k, '0')) for k in
+                                        ('top', 'bottom', 'header', 'footer'))
+        height = int(table.find(qn('hp', 'sz')).get('height'))
+        split = len(block['rows']) > 1 and table.get('pageBreak') == 'CELL'
+        if split:
+            table.find(qn('hp', 'pos')).set('treatAsChar', '0')
+        if height <= body:
+            return
+        # Never silently shrink exact row heights or override cantSplit.
+        # A row spanning more than a page cannot fit between cell boundaries.
+        oversized = [i for i, row in enumerate(block['rows'])
+                     if row.get('trPr') is not None and
+                     _int(row['trPr'].find(_w('trHeight')), 'val', 240) * 5 > body]
+        if not split or oversized:
+            self.warnings.append({'kind': 'degraded_table_geometry', 'feature': 'table_overflow',
+                                  'part': block.get('part'), 'height': height, 'body_height': body,
+                                  'oversized_rows': oversized,
+                                  'detail': 'Table may extend beyond the printable area.'})
+
     def write_blocks(self, parent, blocks):
         for block in blocks:
             if block.get('kind') == 'p':
@@ -543,7 +668,9 @@ class _Writer:
                 self.table_depth += 1
                 try:
                     # The host paragraph carries an inline table's alignment and indent (F2).
-                    write_table(run, block, self.pool, self.write_blocks, host=para)
+                    table = write_table(run, block, self.pool, self.write_blocks, host=para)
+                    if parent.tag == qn('hs', 'sec'):
+                        self._flow_body_table(parent, block, table)
                 finally:
                     self.table_depth -= 1
             else:
@@ -564,10 +691,12 @@ class _Writer:
             self.warnings.append({'kind': 'degraded_word_feature', 'feature': 'unclosed_field_range',
                                   'links': len([x for x in self.open_links if x is not None]),
                                   'comments': sorted(self.open_memos)})
-        return self.package.to_bytes(header=self.pool.header(len(sections)))
+        return self.package.to_bytes(header=self.pool.header(len(sections)), application="hwp-free")
 
 
-def docx_to_hwpx(input_path, output_path, *, overwrite=False, keep_docx_fonts=False, target_font=None, match_source_font=True):
+def docx_to_hwpx(input_path, output_path, *, overwrite=False, keep_docx_fonts=False, target_font=None, match_source_font=None,
+                 recalculate_sum=False, editable_equations=False, preserve_comment_threads=False, apply_picture_edits=False,
+                 preserve_linked_textboxes=False):
     """Build, strictly verify and atomically publish a standalone HWPX.
 
     Errors are returned in a JSON-serializable result; failed publication never
@@ -578,7 +707,7 @@ def docx_to_hwpx(input_path, output_path, *, overwrite=False, keep_docx_fonts=Fa
               'output': os.fspath(output_path), 'warnings': []}
     try:
         source, target = Path(input_path), Path(output_path)
-        if source.resolve() == target.resolve() or (target.exists() and os.path.samefile(source, target)):
+        if same_path(source, target):
             raise ValueError('Input and output must be different files')
         if target.exists() and not overwrite:
             raise FileExistsError('Output already exists: %s' % target)
@@ -587,25 +716,54 @@ def docx_to_hwpx(input_path, output_path, *, overwrite=False, keep_docx_fonts=Fa
         if target_font is not None and not target_font.strip():
             raise ValueError("target font must not be empty")
         if __package__:
-            from .source_fonts import read as read_source_font
+            from .source_fonts import read_profile
         else:
-            from source_fonts import read as read_source_font
-        document = read_docx(source)
-        remembered_font = read_source_font(document.get("customXml", {}))
+            from source_fonts import read_profile
+        document = read_docx(source, annotations=True, inline_charts=True, recalculate_sum=recalculate_sum,
+                             editable_equations=editable_equations, apply_picture_edits=apply_picture_edits)
+        remembered_font, styles = read_profile(document.get("customXml", {}))
         selected_font = target_font.strip() if target_font else (remembered_font if match_source_font and not keep_docx_fonts else None)
         document["target_font"] = selected_font
+        selective = match_source_font is None and not keep_docx_fonts and not target_font
+        if selective and remembered_font:
+            document["source_styles"] = styles
+            if not styles:
+                document["diagnostics"].append({"kind": "source_font_mapping_missing",
+                                                "resolution": "Word fonts retained without a style baseline."})
         writer = _Writer(document)
         data = writer.build()
+        if recalculate_sum:
+            if __package__:
+                from .word_sum_bindings import embed as embed_sums
+            else:
+                from word_sum_bindings import embed as embed_sums
+            data = embed_sums(data, document, writer.warnings)
+        if preserve_comment_threads:
+            if __package__:
+                from .comment_threads import embed
+            else:
+                from comment_threads import embed
+            data = embed(data, source, writer.memo_fields, writer.warnings)
+        if preserve_linked_textboxes:
+            if __package__:
+                from .linked_textboxes import embed_boxes
+            else:
+                from linked_textboxes import embed_boxes
+            data = embed_boxes(data, source, writer.warnings)
         result['warnings'] = writer.warnings
-        result['source_font_restored'] = {'font': selected_font, 'source_font': remembered_font, 'character_styles': writer.pool.source_font_restored}
+        result['source_font_restored'] = {'font': selected_font, 'source_font': remembered_font, 'character_styles': writer.pool.source_font_restored,
+                                          'mode': 'uniform' if selected_font else 'selective' if document.get('source_styles') else 'word',
+                                          'changed_styles': writer.pool.changed_fonts}
         verification = {}
         def strict_verify(path):
             nonlocal verification
             skipped = [w['part'] for w in writer.warnings if w.get('kind') == 'unsupported_image_format_skipped']
             verification = verify_hwpx(path, source_docx=source, allow_legacy_fixtures=False,
-                                       skipped_image_parts=skipped)
+                                       skipped_image_parts=skipped, recalculate_sum=recalculate_sum,
+                                       editable_equations=editable_equations, apply_picture_edits=apply_picture_edits,
+                                       preserve_linked_textboxes=preserve_linked_textboxes)
             return verification
-        publish_hwpx(data, target, verify=strict_verify, overwrite=overwrite)
+        publish_hwpx(data, target, verify=strict_verify, overwrite=overwrite, protected=(source,))
         result.update(ok=True, published=True, verification=verification)
     except Exception as exc:
         result.update(error={'type': type(exc).__name__, 'message': str(exc)})

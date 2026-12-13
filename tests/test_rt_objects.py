@@ -264,11 +264,38 @@ class PictureTests(TemplateCase):
         self.insert_after(7, self.paragraph(run))
         self.publish()
 
+        # A full turn must not trigger the floating-to-inline fallback.
+        shape = LX.SubElement(anchor.find('.//{%s}pic' % PIC), '{%s}spPr' % PIC)
+        LX.SubElement(shape, '{%s}xfrm' % A, rot='21600000', flipH='false')
+        res = TemplateResources(self.raw)
+        run = build_inserted_picture_run(res, png(), 'image/png', char_pr_id='1', holder=anchor[0])
+        self.assertEqual(run.find(hp('pic')).find(hp('pos')).get('treatAsChar'), '0')
+        self.assertFalse(any(w.get('feature') in ('image_transform', 'floating_image_layout') for w in res.diagnostics))
+
     def test_unsupported_anchor_falls_back_inline_with_diagnostic(self):
         anchor = drawing(holder('anchor', 'simplePos="1" behindDoc="0"', '<wp:simplePos x="0" y="0"/>'))
         run = build_inserted_picture_run(self.res, png(), 'image/png', char_pr_id='1', holder=anchor[0])
         self.assertEqual(run.find(hp('pic')).find(hp('pos')).get('treatAsChar'), '1')
         self.assertEqual(self.res.diagnostics[-1]['fallback'], 'inline')
+
+    def test_inserted_picture_crop_percentages(self):
+        def geometry(attrs):
+            inline = drawing(holder(crop=f'<a:srcRect {attrs}/>'))
+            run = build_inserted_picture_run(self.res, png(), 'image/png', char_pr_id='1', holder=inline[0])
+            pic = run.find(hp('pic'))
+            return tuple(dict(pic.find(hp(k)).attrib) for k in ('imgDim', 'imgClip'))
+
+        half = geometry('l="50000"')
+        self.assertEqual((half[0]['dimwidth'], half[1]['left']), ('28800', '14400'))
+        for percent, integer in [('l="50%"', 'l="50000"'), ('t="12.5%"', 't="12500"'),
+                                 ('r="33.33300%" b="2.5%"', 'r="33333" b="2500"'), ('l="0%"', '')]:
+            with self.subTest(percent=percent):
+                self.assertEqual(geometry(percent), geometry(integer))
+        for attrs in ('l="-1%"', 'l="-1000"', 'l="25%" r="75%"', 'l="25000" r="75000"',
+                      't="100%"', 'b="0.0001%"', 't="50%%"'):
+            with self.subTest(attrs=attrs), self.assertRaises(InsertionRefused) as caught:
+                geometry(attrs)
+            self.assertEqual(caught.exception.reason, 'PICTURE_GEOMETRY_INVALID')
 
     def test_crop_and_alt_text(self):
         inline = drawing(holder(crop='<a:srcRect l="10000" r="10000" t="0" b="50000"/>'))

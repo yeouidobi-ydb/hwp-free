@@ -4,7 +4,7 @@ import sqlite3
 import zlib
 from contextlib import closing
 from pathlib import Path
-from .sync_view import flatten
+from .read_page import block_summary, document_blocks
 
 
 def pack(value):
@@ -16,17 +16,12 @@ def unpack(value):
 
 
 def build(folder,doc,manifest):
-    blocks=list(flatten(doc["body"],True))
-    for story in doc["stories"].values():
-        blocks.extend(flatten(story.get("blocks",[]),True))
-        for entry in story.get("entries",[]):blocks.extend(flatten(entry["blocks"],True))
+    blocks=list(document_blocks(doc))
     objects={i:[] for i in range(1,manifest["page_count"]+1)}
     records=[]
     for block in blocks:
         kind=block["kind"]
-        record={"id":block["id"],"kind":kind,"pages":block.get("pages",[]),"title":block.get("title"),
-                "row_count":len(block["rows"]) if "rows" in block else None,
-                "series_count":len(block["series"]) if "series" in block else None}
+        record=block_summary(block)
         records.append((block["id"],kind,pack(record),pack(block)))
         if kind!="paragraph":
             for i in record["pages"]:

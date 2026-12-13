@@ -9,9 +9,59 @@ import re
 from . import hwp5_records as hw
 from .pua_map import PUA, hwp5_pua_font, translate_control, translate_pua
 from .hwp5_ole import extract_preview, image_stream
+from .hwp5_ooxml import NUMFORMAT
 from .hwpx_xml import NS, q, xml
 
 STORIES = {"head": "header", "secd": "header", "foot": "footer", "fn  ": "footnote", "en  ": "endnote"}
+
+
+def _number_label(definition, level):
+    """Translate the HWP numbering placeholders without resolving their counters."""
+    text = definition["template"].replace("^10", "%1" if level >= 9 else "%9")
+    text = re.sub(r"\^([1-9])", r"%\1", text)
+    last = 1 if level >= 9 else level + 1
+    path = ".".join(f"%{n}" for n in range(1, last + 1))
+    text = text.replace("^n", path).replace("^N", path + ".") or f"%{last}"
+    # A private glyph can require a renderer-dependent fallback.
+    return None if any(0xe000 <= ord(c) <= 0xf8ff or ord(c) >= 0xf0000 for c in text) else text
+
+
+def _number_mismatch(source, ref, definition, instances, owners):
+    if not definition or "number" not in source:
+        return "number_definition_missing"
+    key, expected_start, fmt, label = source["number"]
+    if ref[1] != str(0 if source["level"] >= 9 else source["level"]):
+        return "number_level_mismatch"
+    if definition[0] != fmt:
+        return "number_format_mismatch"
+    if label is not None and definition[1] != label:
+        return "number_label_mismatch"
+    if definition[2] != expected_start:
+        return "number_start_mismatch"
+    # IDs can be freely reassigned, but an instance must remain a single
+    # counter sequence, including restarts at the same original start value.
+    if instances.setdefault(key, ref[0]) != ref[0] or owners.setdefault(ref[0], key) != key:
+        return "number_sequence_mismatch"
+    return None
+
+
+def _plain_story_text(root):
+    """Read literal header/footer text, apart from the generated PAGE paragraph."""
+    parts = []
+    for child in root:
+        if child.tag == q("w:p") and child.getnext() is None:
+            instructions = [f.get(q("w:instr"), "") for f in child.iter(q("w:fldSimple"))]
+            instructions.append("".join(f.text or "" for f in child.iter(q("w:instrText"))))
+            if any(code.strip().upper().split()[:1] == ["PAGE"] for code in instructions):
+                continue
+        for item in child.iter(q("w:t"), q("w:tab"), q("w:br")):
+            if item.tag == q("w:t"):
+                parts.append(item.text or "")
+            elif item.tag == q("w:tab") and item.getparent().tag == q("w:r"):
+                parts.append("\t")
+            elif item.tag == q("w:br") and item.get(q("w:type")) in (None, "textWrapping"):
+                parts.append("\n")
+    return "".join(parts)
 
 
 def verify_source(source, docx, counts, grid):
@@ -27,11 +77,37 @@ def verify_source(source, docx, counts, grid):
     inventory = Counter()
     unresolved_bullet_refs = []
     source_paragraphs = defaultdict(list)
+    story_controls = Counter()
+    complex_stories = set()
     file = hw.HwpFile(source)
     try:
+        restart = None
+        sequences = {}
+        def begin_list(paragraph):
+            nonlocal restart
+            kind, raw, level = paragraph["heading"], paragraph["raw_ref"], paragraph["level"]
+            if kind == 2 and 0 < raw < len(file.info.nums) and level < len(file.info.nums[raw]):
+                key = (raw, level >= 9)
+                serial, at, start = sequences.get(key, (0, None, None))
+                if restart is not None:
+                    serial, at, start = serial + 1, level, restart
+                    sequences[key] = serial, at, start
+                definition = file.info.nums[raw][level]
+                paragraph["number"] = ((key, serial), start if at == level else definition["start"],
+                                       NUMFORMAT[min(definition["fmt"], len(NUMFORMAT)-1)],
+                                       _number_label(definition, level))
+                restart = None
+            elif kind == 1 or (kind == 3 and 0 < raw < len(file.info.bullets)):
+                restart = None
+
         def visit(node, story="body", depth=0, width=7200, cs=0):
+            nonlocal restart
             if node.tag == 0x47:
+                if story in ("header", "footer"):
+                    complex_stories.add(story)
                 story = STORIES.get(node.id, story)
+                if node.id in ("head", "foot"):
+                    story_controls[story] += 1
                 if node.id in ("fn  ", "en  "):
                     notes[story] += 1
                 if node.id == "atno":
@@ -137,11 +213,22 @@ def verify_source(source, docx, counts, grid):
                         # Keep every other list reference in the strict count, even
                         # malformed or absent definitions, so those cannot pass silently.
                         inventory["list_paragraphs"] += 1
+                paragraph = source_paragraphs[story][-1]
+                pending = bool(heading)
                 for kind, value, shape in hw.layout_tokens(node,para_id < len(file.info.paras) and file.info.paras[para_id]["heading"]):
+                    # A restart before the first text applies here, one after
+                    # the text applies to the next list. Page resets are separate.
+                    if pending and kind in ("text", "tab", "break"):
+                        begin_list(paragraph)
+                        pending = False
                     if kind in ("ctrl", "unanchored"):
+                        if value.id == "nwno" and story == "body" and not depth and (hw.u32(value.data, 4) & 15) > 5:
+                            restart = hw.u16(value.data, 8)
                         visit(value, story, depth, width, shape)
                     elif kind in ("text", "tab", "break"):
                         texts[story].append(translate_pua(value,hwp5_pua_font(file.info,shape)) if kind == "text" else "\t" if kind == "tab" else "\n")
+                if pending:
+                    begin_list(paragraph)
                 return
             if node.tag in (0x54, 0x55):
                 ole = node.tag == 0x54
@@ -168,6 +255,9 @@ def verify_source(source, docx, counts, grid):
             visit(hw.tree(file.stream(section)))
     finally:
         file.ole.close()
+    plain_stories = {story: [] for story, count in story_controls.items()
+                     if count == 1 and story not in complex_stories and len(source_paragraphs[story]) == 1
+                     and not source_paragraphs[story][0]["heading"] and texts[story]}
     output = defaultdict(list)
     relationships = Counter()
     target_backgrounds = Counter()
@@ -184,6 +274,10 @@ def verify_source(source, docx, counts, grid):
             if story == "document":
                 story = "body"
             root = xml(archive.read(name))
+            if story in plain_stories:
+                literal = _plain_story_text(root)
+                if literal:  # unused first/even slots can be empty
+                    plain_stories[story].append(literal)
             targets = {}
             relpart = f"word/_rels/{PurePosixPath(name).name}.rels"
             if relpart in archive.namelist():
@@ -239,7 +333,11 @@ def verify_source(source, docx, counts, grid):
                         for el in numbering.findall(q("w:abstractNum"))}
             for num in numbering.findall(q("w:num")):
                 levels = dict(abstract[num.find(q("w:abstractNumId")).get(q("w:val"))])
+                starts = {}
                 for override in num.findall(q("w:lvlOverride")):
+                    start = override.find(q("w:startOverride"))
+                    if start is not None:
+                        starts[override.get(q("w:ilvl"))] = start
                     override_level = override.find(q("w:lvl"))
                     if override_level is not None:
                         levels[override.get(q("w:ilvl"))] = override_level
@@ -247,13 +345,22 @@ def verify_source(source, docx, counts, grid):
                     key = (num.get(q("w:numId")), level)
                     valid_lists.add(key)
                     fmt, marker = definition.find(q("w:numFmt")), definition.find(q("w:lvlText"))
+                    start = starts.get(level, definition.find(q("w:start")))
+                    try:
+                        initial = int(start.get(q("w:val"))) if start is not None else 0
+                    except (TypeError, ValueError):
+                        initial = None
                     list_definition[key] = (fmt.get(q("w:val")) if fmt is not None else None,
-                                            marker.get(q("w:val")) if marker is not None else None)
+                                            marker.get(q("w:val")) if marker is not None else None, initial)
     # In stories with a zero-ref bullet, counts alone can hide a marker moved to
     # that paragraph. Align paragraphs by source/target text-stream position and
     # their order at that position; extra ambiguous paragraphs fail closed.
     mapping_issues = []
-    for story in {item["story"] for item in unresolved_bullet_refs}:
+    strict_stories = {item["story"] for item in unresolved_bullet_refs}
+    numbered = {name for name, paragraphs in source_paragraphs.items()
+                if name in ("body", "footnote", "endnote") and any(p["heading"] == 2 for p in paragraphs)}
+    instances, owners = {}, {}
+    for story in sorted(strict_stories | numbered):
         if "".join(texts[story]) != "".join(output[story]):
             mapping_issues.append({"story": story, "reason": "text_stream_mismatch"})
             continue
@@ -271,6 +378,10 @@ def verify_source(source, docx, counts, grid):
             src, dst = src_groups[offset], dst_groups[offset]
             if not any(p["heading"] for p in src) and not any(p["ref"] for p in dst):
                 continue
+            if story not in strict_stories:
+                # Word can insert unnumbered host paragraphs at this offset.
+                src = [p for p in src if p["heading"]]
+                dst = [p for p in dst if p["ref"]]
             if len(src) != len(dst):
                 mapping_issues.append({"story": story, "offset": offset, "reason": "ambiguous_paragraph_alignment",
                                        "source_count": len(src), "docx_count": len(dst)})
@@ -281,6 +392,8 @@ def verify_source(source, docx, counts, grid):
                 reason = None
                 if expected != bool(actual_ref):
                     reason = "marker_on_wrong_paragraph"
+                elif expected and s["heading"] == 2:
+                    reason = _number_mismatch(s, actual_ref, list_definition.get(actual_ref), instances, owners)
                 elif expected and s["heading"] == 3:
                     expected_level = str(0 if s["level"] >= 9 else s["level"])
                     definition = list_definition.get(actual_ref)
@@ -312,6 +425,9 @@ def verify_source(source, docx, counts, grid):
     # Word can duplicate headers for first/even-page scopes and add page fields.
     for story in ("header", "footer"):
         checks[story+"_source_characters"] = not (Counter(decoded.get(story, "")) - Counter(actual.get(story, "")))
+        if story in plain_stories and decoded.get(story):
+            copies = plain_stories[story]
+            checks[story+"_text_order"] = bool(copies) and all(s == decoded[story] for s in copies)
     evidence = dict(inventory, source_tables=len(cells), source_images_available=sum(media.values()),
                     docx_image_instances=sum(actual_media.values()), notes=dict(notes),
                     unresolved_bullet_ref_zero_count=len(unresolved_bullet_refs),

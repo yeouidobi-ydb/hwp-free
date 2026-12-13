@@ -15,9 +15,11 @@ import pymupdf
 if __package__:
     from .hwpx_xml import CONTENT, CT, PKG, MAIN, NS, add, attr, children, elem, first, local, num, q, w, xml
     from .hwpx_styles import color
+    from .picture_matrix import source_extent
 else:
     from hwpx_xml import CONTENT, CT, PKG, MAIN, NS, add, attr, children, elem, first, local, num, q, w, xml
     from hwpx_styles import color
+    from picture_matrix import source_extent
 
 SHAPES={"pic","container","rect","polygon","ellipse","line","connectLine","arc","curve","chart","ole"}
 EMU=127
@@ -108,6 +110,10 @@ def signed(v):
 
 
 def box(e):
+    if local(e) == "pic" and num(first(e, "rotationInfo"), "angle") % 180:
+        extent = source_extent(e)
+        if extent:
+            return extent
     def dim(key):
         return next((signed(num(first(e,tag),key)) for tag in ("sz","curSz","orgSz") if signed(num(first(e,tag),key))>0),1)
     return dim("width"),dim("height")
@@ -221,6 +227,16 @@ def drawing(engine, e, paragraph, story, depth):
     wrap=e.get("textWrap","TOP_AND_BOTTOM")
     host=w(w(paragraph,"r"),"drawing")
     opts={k:0 for k in ("distT","distB","distL","distR")}
+    angle = num(first(e, "rotationInfo"), "angle")
+    flip = first(e, "flip")
+    positioned_transform = (
+        anchored and kind == "pic" and not depth and angle % 90 == 0
+        and (angle or any(num(flip, side) for side in ("horizontal", "vertical")))
+        and wrap in ("IN_FRONT_OF_TEXT", "BEHIND_TEXT")
+        and all(attr(pos, axis + "RelTo") in ("PAGE", "PAPER") and attr(pos, axis + "Align") == align
+                for axis, align in (("horz", "LEFT"), ("vert", "TOP")))
+        and source_extent(e) is not None
+    )
     if anchored:
         # The source stacks objects placed in front of or behind text by position
         # even with its overlap flag off, so Word must be told they may overlap.
@@ -229,14 +245,27 @@ def drawing(engine, e, paragraph, story, depth):
         overlap=1 if wrap in ("IN_FRONT_OF_TEXT","BEHIND_TEXT") else int(attr(pos,"allowOverlap")=="1")
         opts.update(simplePos=0,relativeHeight=max(0,num(e,"zOrder")),behindDoc=int(wrap=="BEHIND_TEXT"),locked=0,
                     layoutInCell=0 if depth and kind=="pic" else 1,allowOverlap=overlap)
+        if positioned_transform:
+            opts.update(locked=num(e, "lock"), allowOverlap=num(pos, "allowOverlap", 1))
+            margins = first(e, "outMargin")
+            for side in ("top", "bottom", "left", "right"):
+                opts["dist" + side[0].upper()] = num(margins, side) * EMU
     frame=add(host,"wp:anchor" if anchored else "wp:inline",**opts)
     if anchored:
         add(frame,"wp:simplePos",x=0,y=0)
         for axis,pre in (("H","horz"),("V","vert")):
-            rel=attr(pos,pre+"RelTo")
-            rel={"PAGE":"page","PAPER":"page","COLUMN":"column" if axis=="H" else "margin","PARA":"column" if axis=="H" else "paragraph"}.get(rel,"margin")
+            origin=attr(pos,pre+"RelTo")
+            if origin=="PAGE":
+                engine.has_page_origin=True
+            # PAGE offsets are signed distances from the text margins, not
+            # paper coordinates or cell-local positions. Older prepared DOCX
+            # files used the paper origin and clamped these distances.
+            margin_origin=origin=="PAGE" and not engine.legacy_page_origin
+            rel={"PAGE":"margin" if margin_origin else "page","PAPER":"page",
+                 "COLUMN":"column" if axis=="H" else "margin",
+                 "PARA":"column" if axis=="H" else "paragraph"}.get(origin,"margin")
             offset=signed(num(pos,pre+"Offset"))
-            if kind=="pic":
+            if kind=="pic" and not margin_origin and not positioned_transform:
                 # Word can move a paragraph anchor after repagination. Use a bounded
                 # page coordinate for nonzero paragraph-relative vertical offsets.
                 if axis=="V" and rel=="paragraph" and offset and not depth:
@@ -263,9 +292,30 @@ def drawing(engine, e, paragraph, story, depth):
                 span=(engine.page_width if axis=="H" else engine.page_height) if rel=="page" else (max_w if axis=="H" else engine.text_height)
                 offset=max(0,min(offset,max(0,span-(width if axis=="H" else height))))
             side=add(frame,"wp:position"+axis,relativeFrom=rel)
-            if offset:add(side,"wp:posOffset").text=str(offset*EMU)
-            else:add(side,"wp:align").text=attr(pos,pre+"Align","LEFT" if axis=="H" else "TOP").lower()
+            if positioned_transform:
+                # Word rotates around the unrotated frame center. Reverse the
+                # HWPX rendered-box offset, preserving odd unit differences.
+                extent_change = width - height if angle % 180 else 0
+                if axis == "V":
+                    extent_change = -extent_change
+                add(side, "wp:posOffset").text = str(((2 * offset - extent_change) * EMU + 1) // 2)
+            elif offset:
+                add(side, "wp:posOffset").text = str(offset * EMU)
+            else:
+                add(side, "wp:align").text = attr(pos, pre + "Align", "LEFT" if axis == "H" else "TOP").lower()
     add(frame,"wp:extent",cx=width*EMU,cy=height*EMU)
+    if not anchored and kind=="pic" and not engine.legacy_inline_rotation:
+        # Word clips inline drawings to their line box. Reserve only the
+        # rotated rectangle's overhang, keeping the unrotated image size.
+        angle=num(first(e,"rotationInfo"),"angle")%180
+        if angle:
+            radians=math.radians(min(angle,180-angle))
+            c,s=(0,1) if angle==90 else (math.cos(radians),math.sin(radians))
+            dx=max(0,math.ceil((width*c+height*s-width)*EMU/2))
+            dy=max(0,math.ceil((width*s+height*c-height)*EMU/2))
+            if dx or dy:
+                add(frame,"wp:effectExtent",l=dx,t=dy,r=dx,b=dy)
+                engine.inline_rotation_changed=True
     if anchored:
         if wrap in ("IN_FRONT_OF_TEXT","BEHIND_TEXT"):add(frame,"wp:wrapNone")
         elif wrap in ("TIGHT","SQUARE","THROUGH"):add(frame,"wp:wrapSquare",wrapText="bothSides")
@@ -274,6 +324,59 @@ def drawing(engine, e, paragraph, story, depth):
         descr=attr(first(e,"shapeComment"),"value") or (first(e,"shapeComment").text if first(e,"shapeComment") is not None else None))
     add(frame,"wp:cNvGraphicFramePr")
     add(add(frame,"a:graphic"),"a:graphicData",uri=uri).append(data)
+
+
+def reserve_inline_picture_left(paragraph, available):
+    """Move a picture-only line away from Word's clipping boundary in a cell."""
+    props = paragraph.find(q('w:pPr'))
+    indent = first(props, 'ind')
+    bidi = first(props, 'bidi')
+    if (indent is None or bidi is not None and bidi.get(q('w:val'), '1') not in ('0', 'false', 'off')
+            or attr(first(props, 'jc'), q('w:val'), 'left') != 'left'):
+        return False
+    if not all(node.tag in (q('w:pPr'), q('w:r')) for node in paragraph):
+        return False
+    content = [node for run in paragraph.findall(q('w:r')) for node in run if node.tag != q('w:rPr')]
+    if not content or content[-1].tag != q('w:drawing'):
+        return False
+    preceding = content[:-1]
+    if preceding and (preceding[-1].tag != q('w:br') or any(
+            node.tag not in (q('w:t'), q('w:br')) or node.get(q('w:type'), 'textWrapping') != 'textWrapping'
+            for node in preceding)):
+        return False
+    inline = content[-1].find(q('wp:inline'))
+    effect = first(inline, 'effectExtent')
+    if effect is None:
+        return False
+    extent = first(inline, 'extent')
+    width, height = num(extent, 'cx'), num(extent, 'cy')
+    overhang = num(effect, 'l')
+    transform = inline.find('./{*}graphic/{*}graphicData/{*}pic/{*}spPr/{*}xfrm')
+    angle = num(transform, 'rot') % (180 * 60000) / 60000
+    if 45 <= angle < 135:
+        # Word uses the portrait axis near vertical. Allow the extra left
+        # overhang measured from that axis when the original cell has room.
+        cosine, sine = (0, 1) if angle == 90 else (abs(math.cos(math.radians(angle))), math.sin(math.radians(angle)))
+        rotated_width = width * cosine + height * sine
+        overhang = max(overhang, math.ceil((rotated_width - height) / 2))
+    if not overhang:
+        return False
+    emu_per_twip = 5 * EMU
+    needed = (overhang + emu_per_twip - 1) // emu_per_twip
+    left = num(indent, q('w:left'))
+    first_line = num(indent, q('w:firstLine')) - num(indent, q('w:hanging'))
+    picture_left = left if preceding else left + first_line
+    right = (needed + num(indent, q('w:right'))) * emu_per_twip + width + num(effect, 'r')
+    if picture_left >= needed or right > available * EMU:
+        return False
+    indent.set(q('w:left'), str(left + needed - picture_left))
+    if preceding:
+        # Keep the text on the first line at its original position.
+        first_line -= needed - picture_left
+        indent.attrib.pop(q('w:firstLine'), None)
+        indent.attrib.pop(q('w:hanging'), None)
+        indent.set(q('w:hanging') if first_line < 0 else q('w:firstLine'), str(abs(first_line)))
+    return True
 
 
 def child_frame(child):
@@ -419,7 +522,12 @@ def graphic(engine,e,story,depth,origin,extent=None,picture_frame=False):
         engine.stats["draw_texts"]+=1
         text=w(add(shape,"wps:txbx"),"txbxContent")
         sub=first(tx,"subList")
-        if sub is not None:engine.blocks(sub,text,story.nested(),depth)
+        if sub is not None:
+            if any(sub.get(key,"").strip().lstrip("0") for key in ("linkListIDRef","linkListNextIDRef")):
+                engine.notice("textbox_link_reference_not_preserved",
+                              "HWPX text box link references are not represented in the independent Word text boxes.",
+                              "warning")
+            engine.blocks(sub,text,story.nested(),depth)
         if not len(text):w(text,"p")
     mar=first(tx,"textMargin")
     props=add(shape,"wps:bodyPr",**{k:num(mar,s)*EMU for k,s in zip(("lIns","tIns","rIns","bIns"),("left","top","right","bottom"))})

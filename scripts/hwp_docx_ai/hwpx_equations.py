@@ -9,7 +9,7 @@ GREEK = dict(zip("alpha beta gamma delta epsilon zeta eta theta iota kappa lambd
 SYMBOL = dict(zip("times cdot div pm mp neq leq geq approx equiv infinity inf partial nabla in notin subset supset cup cap rightarrow leftarrow forall exists ldots cdots".split(),"×⋅÷±∓≠≤≥≈≡∞∞∂∇∈∉⊂⊃∪∩→←∀∃…⋯"))
 SYMBOL.update({"<=":"≤",">=":"≥","!=":"≠","->":"→","~":" ","\x60":"\u2009"})
 NARY = {"SUM":"∑","INT":"∫","IINT":"∬","PROD":"∏","BIGCUP":"⋃","BIGCAP":"⋂"}
-UNSUPPORTED = {"CASES", "PILE", "RPILE", "LPILE", "EQALIGN", "ATOP", "CHOOSE", "UNDERBRACE", "OVERBRACE"}
+UNSUPPORTED = {"CASES", "PILE", "RPILE", "LPILE", "EQALIGN", "CHOOSE", "UNDERBRACE", "OVERBRACE"}
 
 
 def m(tag, *children, val=None):
@@ -55,13 +55,14 @@ class Parser:
         nodes=[]
         while self.peek() and self.peek().upper() not in stop:
             token=self.peek().upper()
-            if token=="OVER":
+            if token in ("OVER", "ATOP"):
                 self.take()
                 if not nodes:
                     raise ValueError("Missing numerator")
                 numerator=nodes.pop()
                 denominator=self.term()
-                nodes.append(m("f",m("num",numerator),m("den",denominator)))
+                props=[m("fPr",m("type",val="noBar"))] if token=="ATOP" else []
+                nodes.append(m("f",*props,m("num",numerator),m("den",denominator)))
             else:
                 nodes.append(self.term())
         return nodes
@@ -117,8 +118,14 @@ class Parser:
             self.expect("RIGHT")
             right=self.take()
             return self.delimiter("" if left=="." else left,"" if right=="." else right,content)
-        if key=="SQRT":
-            return m("rad",m("radPr",m("degHide",val=1)),m("deg"),m("e",*self.argument()))
+        if key in ("ROOT","SQRT"):
+            first=self.argument()
+            if self.peek().upper()=="OF":
+                self.take()
+                if not first:
+                    raise ValueError("Missing root index")
+                return m("rad",m("radPr",m("degHide",val=0)),m("deg",*first),m("e",*self.argument()))
+            return m("rad",m("radPr",m("degHide",val=1)),m("deg"),m("e",*first))
         if key in NARY:
             sub,sup=self.limits()
             props=m("naryPr",m("chr",val=NARY[key]),m("limLoc",val="undOvr"),
@@ -151,7 +158,7 @@ class Parser:
                 return matrix
             a,b=("(",")") if key=="PMATRIX" else ("[","]")
             return self.delimiter(a,b,[matrix])
-        if token in ("}","OVER"):
+        if key in ("}","OVER","ATOP"):
             raise ValueError("Unexpected group terminator or fraction operator")
         return run(token)
 

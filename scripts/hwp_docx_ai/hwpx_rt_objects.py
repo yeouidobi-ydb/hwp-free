@@ -44,12 +44,12 @@ from lxml import etree as LET
 
 if __package__:
     from . import hwpx_writer as _hw
-    from .docx_source import _Reader
+    from .docx_source import _Reader, image_transform_warning
     from .hwpx_package import qn
     from .hwpx_write_tables import write_table
 else:
     import hwpx_writer as _hw
-    from docx_source import _Reader
+    from docx_source import _Reader, image_transform_warning
     from hwpx_package import qn
     from hwpx_write_tables import write_table
 
@@ -786,16 +786,31 @@ def sniff_picture(data, media_type=None):
     return kind
 
 
+def crop_edges(rect):
+    """Parse DrawingML edges in thousandths of a percent without rounding."""
+    from decimal import Decimal
+    edges = []
+    for side in 'ltrb':
+        raw = rect.get(side, '0').strip()
+        if re.fullmatch(r'[+-]?[0-9]+', raw):
+            edges.append(Decimal(raw))
+        elif re.fullmatch(r'[+-]?[0-9]+(?:\.[0-9]+)?%', raw):
+            edges.append(Decimal(raw[:-1] + 'E3'))
+        else:
+            return None
+    return tuple(edges)
+
+
 def _crop_from_holder(holder):
     if holder is None:
         return None
     rect = holder.find(".//{%s}srcRect" % A)
     if rect is None:
         return None
-    try:
-        return {side: int(rect.get(side, "0").rstrip("%") or 0) for side in ("l", "t", "r", "b")}
-    except ValueError as exc:
-        raise InsertionRefused("PICTURE_GEOMETRY_INVALID", "invalid crop") from exc
+    edges = crop_edges(rect)
+    if edges is None or any(v != v.to_integral_value() or not 0 <= v <= 100000 for v in edges):
+        raise InsertionRefused("PICTURE_GEOMETRY_INVALID", "invalid crop")
+    return dict(zip("ltrb", map(int, edges)))
 
 
 def _apply_crop(pic, crop, width, height):
@@ -816,6 +831,32 @@ def _apply_crop(pic, crop, width, height):
     dim.set("dimwidth", str(full_w))
     dim.set("dimheight", str(full_h))
     return True
+
+
+def apply_picture_crop(pic, edges, width, height):
+    """Write l/t/r/b (0.001 percent) to a detached picture and return the projected edges."""
+    clip, dim = pic.find(qn("hp", "imgClip")), pic.find(qn("hp", "imgDim"))
+    if (clip is None or dim is None or edges is None or len(edges) != 4 or min(width, height) <= 0
+            or any(not 0 <= v < 100000 or int(v) != v for v in edges)):
+        raise InsertionRefused("PICTURE_GEOMETRY_INVALID", "invalid crop")
+    if not _apply_crop(pic, dict(zip("ltrb", edges)), width, height):
+        clip.attrib.update({"left": "0", "top": "0", "right": str(width), "bottom": str(height)})
+        dim.attrib.update({"dimwidth": str(width), "dimheight": str(height)})
+    dw, dh = int(dim.get("dimwidth")), int(dim.get("dimheight"))
+    if min(dw, dh) <= 0 or max(dw, dh) > 2147483647:
+        raise InsertionRefused("PICTURE_GEOMETRY_INVALID", "cropped image size out of range")
+    units = (int(clip.get("left")), int(clip.get("top")), dw - int(clip.get("right")), dh - int(clip.get("bottom")))
+    projected = tuple(round(100000 * n / d) for n, d in zip(units, (dw, dh, dw, dh)))
+    if (any(v and not n for v, n in zip(edges, projected))
+            or projected[0] + projected[2] >= 100000 or projected[1] + projected[3] >= 100000):
+        raise InsertionRefused("PICTURE_GEOMETRY_INVALID", "crop cannot be represented in HWPX units")
+    return projected
+
+
+def crop_rounding(picture_index, requested, projected):
+    """Report exactly which edges differ after the integer HWPX coordinate conversion."""
+    return {"picture": picture_index,
+            "requested": dict(zip("ltrb", map(int, requested))), "projected": dict(zip("ltrb", projected))}
 
 
 def build_inserted_picture_run(resources, data, media_type=None, cx=None, cy=None, *, char_pr_id,
@@ -863,6 +904,10 @@ def _picture_run(resources, data, media_type, cx, cy, *, char_pr_id, holder, cro
         except ImportError as exc:
             raise InsertionRefused("PICTURE_FORMAT_UNSUPPORTED",
                                    "%s needs Pillow to become PNG" % kind[1].upper()) from exc
+    if std_holder is not None:
+        orientation = image_transform_warning(std_holder)
+        if orientation:
+            resources.diagnostics.append(orientation)
     anchored = std_holder is not None and std_holder.tag == "{%s}anchor" % WP
     item = {"kind": "image", "part": "word/media/inserted", "width": cx, "height": cy, "anchored": anchored}
     if anchored:

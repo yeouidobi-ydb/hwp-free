@@ -83,6 +83,25 @@ def win_span(face):
         return height/f["head"].unitsPerEm if height>0 else 1.
 
 
+_WORD_MALGUN = Path("/Applications/Microsoft Word.app/Contents/Resources/DFonts/malgun.ttf")
+
+
+@lru_cache(maxsize=256)
+def hwpx_line_span(face):
+    """Use Word's own Korean font metrics when Windows registration is absent."""
+    if face.casefold() not in ("맑은 고딕", "malgun gothic") or face.lower() in fonts():
+        return win_span(face)
+    try:
+        with TTFont(_WORD_MALGUN, lazy=True) as font:
+            metrics = font["OS/2"]
+            span = (metrics.usWinAscent + metrics.usWinDescent) / font["head"].unitsPerEm
+            if span > 0:
+                return span
+    except (OSError, KeyError, ValueError, TTLibError, ZeroDivisionError):
+        pass
+    return win_span(face)
+
+
 @lru_cache(maxsize=128)
 def measured_font(face,bold):
     entry = (fonts().get((face+" Bold").lower()) if bold else None) or fonts().get(face.lower())

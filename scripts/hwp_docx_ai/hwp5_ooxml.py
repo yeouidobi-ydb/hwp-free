@@ -413,6 +413,8 @@ class Format:
     def __init__(self,info,report):
         self.info=info
         self.report=report
+        self.style_fonts={}
+        self.font_style_ids={}
         self.run_cache={}
         self.para_cache={}
 
@@ -481,6 +483,29 @@ class Format:
     def bf(self,index):
         return self.info.borders[index] if 0<index<len(self.info.borders) else None
 
+    def font_style(self, cs, lang, props):
+        # Word stores one resolved face for the whole run. Keep the original
+        # seven-script mapping separately, including many-to-one substitutions.
+        fonts = props.find(q("w:rFonts"))
+        if fonts is None or cs >= len(self.info.chars):
+            return None
+        name = fonts.get(q("w:eastAsia"))
+        if not name:
+            return None
+        indices = self.info.chars[cs]["face"]
+        names = self.info.fonts[lang]
+        if indices[lang] >= len(names) or not names[indices[lang]]:
+            return None
+        key = (tuple(indices), name)
+        if key not in self.font_style_ids:
+            slots = ("hangul", "latin", "hanja", "japanese", "other", "symbol", "user")
+            originals = {slot: names[idx] for slot, names, idx in
+                         zip(slots, self.info.fonts, indices) if idx < len(names) and names[idx]}
+            style_id = f"H5Run{len(self.style_fonts)}"
+            self.style_fonts[style_id] = (name, originals)
+            self.font_style_ids[key] = style_id
+        return self.font_style_ids[key]
+
     def text(self,p,value,cs):
         face=hwp5_pua_font(self.info,cs)
         for fragment,changed in pua_spans(value,face):
@@ -492,6 +517,10 @@ class Format:
                     if rf is not None:
                         for slot in ("ascii","hAnsi","eastAsia","cs"):
                             rf.set(q("w:"+slot),"Segoe UI Symbol")
+                if not changed:
+                    style_id = self.font_style(cs, lang, rp)
+                    if style_id:
+                        rp.insert(0, el("w:rStyle", val=style_id))
                 r.append(rp)
                 space=rp.find(q("w:spacing"))
                 if space is not None and re.search(r"[\d,.]",chars):

@@ -482,6 +482,67 @@ class ConversionTests(unittest.TestCase):
         self.assertTrue(_replace_source_text(para, rec, '\u2611 Label text'))
         self.assertEqual(para.find('.//' + hp + 'checkBtn').get('value'), 'CHECKED')
 
+    def test_checkbox_uses_visible_offsets_without_rewriting_legacy_captions(self):
+        from unittest.mock import patch
+        from hwp_docx_ai.hwpx_roundtrip import embed_anchors
+        base, faces, template = (self.dir / name for name in ('base.hwpx', 'faces.hwpx', 'template.hwpx'))
+        template_hwpx(base)
+        def symbol(root):
+            pool = root.find('.//hh:fontface[@lang="USER"]', NS)
+            face = deepcopy(pool[0])
+            face.set('id', str(len(pool)))
+            face.set('face', 'Symbol')
+            pool.append(face)
+            pool.set('fontCnt', str(len(pool)))
+            chars = root.find('.//hh:charProperties', NS)
+            char = deepcopy(chars[0])
+            char.set('id', str(len(chars)))
+            char.find('hh:fontRef', NS).set('user', face.get('id'))
+            chars.append(char)
+            chars.set('itemCnt', str(len(chars)))
+        rewrite(base, faces, symbol, HEAD)
+        named = xmlpart(faces, HEAD).find('.//hh:charProperties', NS)[-1].get('id')
+        def controls(root):
+            run = root.findall('hp:p', NS)[1].find('hp:run', NS)
+            run.remove(run.find('hp:t', NS))
+            LX.SubElement(run, qn('hp', 'checkBtn'), caption='A \U000f012b', value='0')
+            LX.SubElement(run, qn('hp', 't')).text = ' | '
+            btn = LX.SubElement(run, qn('hp', 'checkBtn'), caption='B \uf022', value='UNCHECKED')
+            LX.SubElement(btn, qn('hp', 'formCharPr'), followContext='0', charPrIDRef=named)
+        rewrite(faces, template, controls, SECTION)
+        prepared, edit, out = (self.dir / name for name in ('prepared.docx', 'edit.docx', 'out.hwpx'))
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify')
+        def toggle(root):
+            marks = [n for n in root.iter(w('t')) if n.text == '☐']
+            marks[1].text = '☑'
+        rewrite(prepared, edit, toggle)
+        self.invoke('roundtrip', edit, '--template', template, '-o', out, '--verify')
+        expected = xmlpart(template, SECTION)
+        list(expected.iter(qn('hp', 'checkBtn')))[1].set('value', 'CHECKED')
+        self.assertEqual(ET.tostring(xmlpart(out, SECTION)), ET.tostring(expected))
+        manifest = json.loads(base64.b64decode(xmlpart(prepared, ITEM).text))
+        record, = [a for a in manifest['anchors'] if a.get('kind') == 'checkbox']
+        self.assertEqual(record['text'], '☐ A (인) | ☐ B ∀')
+        self.assertEqual(record['check_positions'], [0, len('☐ A (인) | ')])
+        def relabel(root):
+            toggle(root)
+            next(n for n in root.iter(w('t')) if n.text == '인').text = '외'
+        rewrite(prepared, edit, relabel)
+        bad = self.dir / 'bad.hwpx'
+        self.invoke('roundtrip', edit, '--template', template, '-o', bad, exit_code=1)
+        self.assertFalse(bad.exists())
+        def shift(root):
+            record['check_positions'][1] -= 2
+            root.text = base64.b64encode(json.dumps(manifest).encode()).decode()
+        rewrite(prepared, edit, shift, ITEM)
+        result = self.invoke('roundtrip', edit, '--template', template, '-o', bad, exit_code=1)
+        self.assertEqual(result['error_code'], 'ANCHORS_LOST')
+        with patch('hwp_docx_ai.hwpx_roundtrip.embed_anchors',
+                   lambda e, digest: embed_anchors(e, digest, legacy_labels=True)):
+            self.invoke('convert', template, '-o', self.dir / 'old.docx', '--roundtrip-anchors')
+        self.invoke('roundtrip', self.dir / 'old.docx', '--template', template, '-o', self.dir / 'old.hwpx')
+        self.assertEqual(template.read_bytes(), (self.dir / 'old.hwpx').read_bytes())
+
     def test_protected_space_child_and_tail(self):
         from hwp_docx_ai.hwpx_roundtrip import _replace_source_text
         hp = '{http://www.hancom.co.kr/hwpml/2011/paragraph}'
@@ -1305,8 +1366,14 @@ class SourceFonts(unittest.TestCase):
         with patch('hwp_docx_ai.source_fonts.add_to_package'):
             self.invoke('convert', template, '-o', plain)
         with ZipFile(original) as a, ZipFile(plain) as b:
-            self.assertEqual({n: a.read(n) for n in a.namelist() if n.startswith('word/')},
-                             {n: b.read(n) for n in b.namelist() if n.startswith('word/')})
+            rels = 'word/_rels/document.xml.rels'
+            self.assertEqual({n: a.read(n) for n in a.namelist() if n.startswith('word/') and n != rels},
+                             {n: b.read(n) for n in b.namelist() if n.startswith('word/') and n != rels})
+            root = LX.fromstring(a.read(rels))
+            extra, = [r for r in root if r.get('Target') == '../' + ITEM]
+            self.assertTrue(extra.get('Type').endswith('/customXml'))
+            root.remove(extra)
+            self.assertEqual(LX.tostring(root, method='c14n'), LX.tostring(LX.fromstring(b.read(rels)), method='c14n'))
             self.assertEqual(read({ITEM: a.read(ITEM)}), 'Arial')
         edited = self.dir / 'edited.docx'
         def change(root):
@@ -1318,8 +1385,8 @@ class SourceFonts(unittest.TestCase):
                 for slot in ('ascii', 'hAnsi', 'eastAsia', 'cs'):
                     fonts.set(w(slot), '\ub9d1\uc740 \uace0\ub515' if slot == 'eastAsia' else 'Calibri')
         rewrite(original, edited, change)
-        for option, expected in (((), 'Arial'), (('--keep-docx-fonts',), '\ub9d1\uc740 \uace0\ub515'), (('--target-font', 'HY\uc2e0\uba85\uc870'), 'HY\uc2e0\uba85\uc870')):
-            out = self.dir / (str(len(option)) + ('target' if len(option) == 2 else '') + '.hwpx')
+        for option, expected in (((), '맑은 고딕'), (('--match-source-font',), 'Arial'), (('--keep-docx-fonts',), '\ub9d1\uc740 \uace0\ub515'), (('--target-font', 'HY\uc2e0\uba85\uc870'), 'HY\uc2e0\uba85\uc870')):
+            out = self.dir / ((option[0] if option else 'default') + '.hwpx')
             result = self.invoke('docx-to-hwpx', edited, '-o', out, *option)
             head = xmlpart(out, HEAD)
             faces = {x.get('id'): x.get('face') for x in head.findall('.//hh:fontface[@lang="HANGUL"]/hh:font', NS)}
@@ -1327,8 +1394,8 @@ class SourceFonts(unittest.TestCase):
             section = xmlpart(out, SECTION)
             used = {faces[refs[r.get('charPrIDRef')]] for r in section.findall('.//hp:run', NS) if any((t.text or '').strip() for t in r.findall('hp:t', NS))}
             self.assertIn(expected, used)
-            if option != ('--keep-docx-fonts',): self.assertEqual(used, {expected})
-            self.assertEqual(result['source_font_restored']['font'], None if option == ('--keep-docx-fonts',) else expected)
+            self.assertEqual(used, {expected})
+            self.assertEqual(result['source_font_restored']['font'], expected if option in (('--match-source-font',), ('--target-font', 'HY신명조')) else None)
         no_metadata = self.dir / 'no-metadata.hwpx'
         self.assertIsNone(self.invoke('docx-to-hwpx', plain, '-o', no_metadata)['source_font_restored']['font'])
 
@@ -1360,7 +1427,7 @@ class SourceFonts(unittest.TestCase):
                     fonts.set(w(slot), '\ub9d1\uc740 \uace0\ub515' if index % 2 else 'Calibri')
         rewrite(prepared, edited, change)
         out = self.dir / 'hwp5.hwpx'
-        result = self.invoke('docx-to-hwpx', edited, '-o', out, '--verify')
+        result = self.invoke('docx-to-hwpx', edited, '-o', out, '--verify', '--match-source-font')
         self.assertEqual(result['source_font_restored']['font'], 'Test Font')
         header = xmlpart(out, HEAD)
         faces = {x.get('id'): x.get('face') for x in header.findall('.//hh:fontface[@lang="HANGUL"]/hh:font', NS)}
@@ -1385,6 +1452,153 @@ class SourceFonts(unittest.TestCase):
             engine = SimpleNamespace(src=SimpleNamespace(sections=['section.xml'], z=z),
                 styles=SimpleNamespace(maps={'charPr': {'0': refs[0], '1': refs[1]}}, faces={'hangul': {'0': 'English', '1': 'Korean'}}), subst={})
             self.assertEqual(read({ITEM: hwpx_profile(engine)}), 'Korean')
+
+    def test_complex_script_font_uses_other_with_inheritance_and_overrides(self):
+        from docx import Document
+        from docx.enum.style import WD_STYLE_TYPE
+        from hwp_docx_ai.source_fonts import embed
+        doc = Document()
+        style = doc.styles.add_style('Arabic', WD_STYLE_TYPE.PARAGRAPH)
+        style._element.get_or_add_rPr().get_or_add_rFonts().set(w('cs'), 'Traditional Arabic')
+        for i in range(4):
+            p = doc.add_paragraph(style=style if i in (1, 2) else None)
+            run = p.add_run('한글 ABC مرحبا')
+            fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+            fonts.set(w('eastAsia'), '굴림')
+            fonts.set(w('ascii'), 'Arial')
+            fonts.set(w('hAnsi'), 'Cambria')
+            if i in (0, 2):
+                fonts.set(w('cs'), 'Arabic Typesetting')
+        src = self.dir / 'arabic.docx'
+        doc.save(src)
+        names = ['Arabic Typesetting', 'Traditional Arabic', 'Arabic Typesetting', 'Arial']
+        for mode, options, forced in [('plain', (), None), ('source', ('--match-source-font',), '바탕'),
+                                      ('keep', ('--keep-docx-fonts',), None),
+                                      ('target', ('--target-font', '돋움'), '돋움')]:
+            with self.subTest(mode=mode):
+                if mode == 'source':
+                    embed(src, {'바탕': 1}, {})
+                out = self.dir / (mode + '.hwpx')
+                self.invoke('docx-to-hwpx', src, '-o', out, '--verify', *options)
+                hd = xmlpart(out, HEAD)
+                pools = {f.get('lang').lower(): {e.get('id'): e.get('face') for e in f}
+                         for f in hd.iter(qn('hh', 'fontface'))}
+                refs = {c.get('id'): c.find(qn('hh', 'fontRef')) for c in hd.iter(qn('hh', 'charPr'))}
+                used = [refs[r.get('charPrIDRef')] for r in xmlpart(out, SECTION).iter(qn('hp', 'run'))
+                        if any('مرحبا' in (t.text or '') for t in r.findall(qn('hp', 't')))]
+                for slot, expected in [('other', names), ('latin', ['Arial'] * 4), ('hangul', ['굴림'] * 4)]:
+                    self.assertEqual([pools[slot][r.get(slot)] for r in used], [forced] * 4 if forced else expected)
+                if mode == 'keep':
+                    back = self.dir / 'back.docx'
+                    report = self.invoke('convert', out, '-o', back, '--verify')
+                    styles = {e.get(w('styleId')): e.find('w:rPr/w:rFonts', NS)
+                              for e in xmlpart(back, 'word/styles.xml').iter(w('style'))}
+                    actual = [styles[r.find('w:rPr/w:rStyle', NS).get(w('val'))].get(w('cs'))
+                              for r in xmlpart(back, MAIN).iter(w('r')) if r.findtext(w('t')) == 'مرحبا']
+                    self.assertEqual(actual, [report['font_substitutions'].get(name, name) for name in names])
+
+    def test_source_font_counts_body_tails_and_cells_but_not_memo_contents(self):
+        from unittest.mock import patch
+        from docx import Document
+        from hwp_docx_ai.source_fonts import ITEM as FONT_ITEM, hwpx_profile
+        def face(run, name):
+            fonts = run._r.get_or_add_rPr().get_or_add_rFonts()
+            for slot in ('ascii', 'hAnsi', 'eastAsia'):
+                fonts.set(w(slot), name)
+        for case, text in (('tab', 'X\t나다'), ('line', 'X\n나다'), ('memo', '나다'), ('table', '나다')):
+            with self.subTest(case=case):
+                source = self.dir / (case + '.docx')
+                template = source.with_suffix('.hwpx')
+                doc = Document()
+                p = doc.add_paragraph()
+                run = p.add_run('가')
+                face(run, '바탕')
+                if case == 'memo':
+                    extra = doc.add_comment(run, text=text, author='A').paragraphs[0].runs[-1]
+                elif case == 'table':
+                    extra = doc.add_table(1, 1).cell(0, 0).paragraphs[0].add_run(text)
+                else:
+                    extra = p.add_run(text)
+                face(extra, '돋움')
+                doc.save(source)
+                self.invoke('docx-to-hwpx', source, '-o', template, '--verify')
+                prepared = self.dir / (case + '-prepared.docx')
+                self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify')
+                expected = {'바탕': 1} if case == 'memo' else {'바탕': 1, '돋움': 2}
+                dominant = '바탕' if case == 'memo' else '돋움'
+                def counts(path):
+                    with ZipFile(path) as z:
+                        meta = LX.fromstring(z.read(FONT_ITEM))
+                    return {n.get('name'): int(n.get('weight')) for n in meta.findall('{*}font')}
+                self.assertEqual(counts(prepared), expected)
+                new = self.dir / (case + '-new.hwpx')
+                result = self.invoke('docx-to-hwpx', prepared, '-o', new, '--verify')
+                self.assertEqual(result['source_font_restored']['source_font'], dominant)
+                self.assertEqual(result['source_font_restored']['mode'], 'selective')
+                uniform = self.dir / (case + '-uniform.hwpx')
+                result = self.invoke('docx-to-hwpx', prepared, '-o', uniform, '--match-source-font', '--verify')
+                self.assertEqual(result['source_font_restored']['font'], dominant)
+                self.invoke('roundtrip', prepared, '--template', template, '-o', prepared.with_suffix('.hwpx'))
+                if case != 'table':
+                    old = self.dir / (case + '-old.docx')
+                    with patch('hwp_docx_ai.source_fonts.hwpx_profile', lambda e: hwpx_profile(e, legacy=True)):
+                        self.invoke('convert', template, '-o', old, '--roundtrip-anchors')
+                    self.assertNotEqual(counts(old), expected)
+                    self.invoke('roundtrip', old, '--template', template, '-o', old.with_suffix('.hwpx'))
+
+    def test_source_font_uses_accepted_body_and_handles_legacy_missing_profile(self):
+        from unittest.mock import patch
+        from docx import Document
+        from hwp_docx_ai.source_fonts import ITEM as FONT_ITEM, hwpx_profile
+        for case in ('delete', 'insert', 'delete-table', 'tail-only'):
+            with self.subTest(case=case):
+                doc = Document()
+                p = doc.add_paragraph()
+                if case != 'tail-only':
+                    p.add_run('가')._r.get_or_add_rPr().get_or_add_rFonts().set(w('eastAsia'), '바탕')
+                if case == 'delete-table':
+                    p = doc.add_table(1, 1).cell(0, 0).paragraphs[0]
+                run = p.add_run('나다')
+                run._r.get_or_add_rPr().get_or_add_rFonts().set(w('eastAsia'), '돋움')
+                src, seed, template = (self.dir / (case + ext) for ext in ('.docx', '-seed.hwpx', '.hwpx'))
+                doc.save(src)
+                self.invoke('docx-to-hwpx', src, '-o', seed, '--verify')
+                def change(root):
+                    text = next(t for t in root.iter(qn('hp', 't')) if t.text == '나다')
+                    if case == 'tail-only':
+                        text.text = None
+                        LX.SubElement(text, qn('hp', 'tab'), width='4000', leader='0', type='1').tail = '나다'
+                        return
+                    target = next(root.iter(qn('hp', 'tbl'))) if case == 'delete-table' else text
+                    kind = 'insert' if case == 'insert' else 'delete'
+                    for suffix, place in [('Begin', target.addprevious), ('End', target.addnext)]:
+                        ctrl = LX.Element(qn('hp', 'ctrl'))
+                        LX.SubElement(ctrl, qn('hp', kind + suffix), Id='7')
+                        place(ctrl)
+                rewrite(seed, template, change, SECTION)
+                prepared = self.dir / (case + '-prepared.docx')
+                self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify')
+                with ZipFile(prepared) as z:
+                    meta = LX.fromstring(z.read(FONT_ITEM))
+                    shown = ''.join(LX.fromstring(z.read(MAIN)).itertext(w('t')))
+                self.assertEqual(shown, '가' if case.startswith('delete') else '나다' if case == 'tail-only' else '가나다')
+                self.assertEqual(meta.get('dominant'), '바탕' if case.startswith('delete') else '돋움')
+                self.invoke('roundtrip', prepared, '--template', template, '-o', prepared.with_suffix('.hwpx'))
+                old = self.dir / (case + '-old.docx')
+                with patch('hwp_docx_ai.source_fonts.hwpx_profile', lambda e: hwpx_profile(e, legacy=True)):
+                    self.invoke('convert', template, '-o', old, '--roundtrip-anchors')
+                with ZipFile(old) as z:
+                    self.assertEqual(FONT_ITEM in z.namelist(), case != 'tail-only')
+                self.invoke('roundtrip', old, '--template', template, '-o', old.with_suffix('.hwpx'))
+                if case == 'tail-only':
+                    def drop_digest(root):
+                        manifest = json.loads(base64.b64decode(root.text))
+                        del manifest['protected'][FONT_ITEM]
+                        root.text = base64.b64encode(json.dumps(manifest).encode()).decode()
+                    damaged = self.dir / 'damaged.docx'
+                    rewrite(prepared, damaged, drop_digest, ITEM)
+                    rep = self.invoke('roundtrip', damaged, '--template', template, '-o', self.dir / 'bad.hwpx', exit_code=1)
+                    self.assertEqual(rep['error_code'], 'ANCHORS_LOST')
 
     def test_anchored_new_and_legacy_metadata_projections(self):
         from unittest.mock import patch
@@ -1488,6 +1702,320 @@ class AnchorFixTests(unittest.TestCase):
         output = StringIO()
         with redirect_stdout(output): actual = main([str(a) for a in args] + ['--json'])
         self.assertEqual(actual, code, output.getvalue()); return json.loads(output.getvalue())
+    def test_title_page_switch_is_reported_even_with_unchanged_story_references(self):
+        from docx import Document
+        for enabled in (False, True):
+            source, template, prepared, edit = (self.dir / f'{enabled}-{name}' for name in
+                                                 ('src.docx', 'src.hwpx', 'prepared.docx', 'edit.docx'))
+            doc = Document()
+            doc.sections[0].header.paragraphs[0].text = 'Header'
+            doc.sections[0].different_first_page_header_footer = enabled
+            doc.add_paragraph('First')
+            doc.add_paragraph('Second')
+            doc.save(source)
+            self.invoke('docx-to-hwpx', source, '-o', template, '--verify')
+            self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify')
+            for position in ('single', 'head', 'tail'):
+                for value in (None, 'false', '1'):
+                    with self.subTest(enabled=enabled, position=position, value=value):
+                        def change(root):
+                            body = root.find(w('body'))
+                            section = body.find(w('sectPr'))
+                            if position != 'single':
+                                head = deepcopy(section)
+                                body.find('w:p/w:pPr', NS).append(head)
+                                if position == 'head':
+                                    section = head
+                            if enabled:
+                                section.remove(section.find(w('titlePg')))
+                            if value is not None:
+                                LX.SubElement(section, w('titlePg'), {w('val'): value})
+                        rewrite(prepared, edit, change)
+                        dest = self.dir / f'{enabled}-{position}-{value}.hwpx'
+                        args = ('roundtrip', edit, '--template', template, '-o', dest, '--verify')
+                        if enabled == (value == '1'):
+                            self.assertEqual(self.invoke(*args)['unapplied'], [])
+                            continue
+                        result = self.invoke(*args, code=1)
+                        self.assertFalse(dest.exists())
+                        partial = self.invoke(*args, '--allow-partial')
+                        for report in (result, partial):
+                            miss, = report['unapplied']
+                            self.assertEqual(miss['reason'], 'SECTION_TITLE_PAGE_NOT_APPLIED')
+                            self.assertEqual(miss['where'], 'Section 2' if position == 'tail' else 'Section 1')
+
+    def test_split_keeps_inherited_references_and_reports_swapped_stories(self):
+        from docx import Document
+        source, template, prepared, edit = (self.dir / name for name in
+                                            ('src.docx', 'src.hwpx', 'prepared.docx', 'edit.docx'))
+        doc = Document()
+        doc.settings.odd_and_even_pages_header_footer = True
+        for kind in ('header', 'footer'):
+            getattr(doc.sections[0], kind).paragraphs[0].text = kind + ' A'
+            getattr(doc.sections[0], 'even_page_' + kind).paragraphs[0].text = kind + ' B'
+        doc.add_paragraph('First')
+        doc.add_paragraph('Second')
+        doc.save(source)
+        self.invoke('docx-to-hwpx', source, '-o', template, '--verify')
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify')
+        for case, expected in [('single', None), ('inherit', None), ('same', None),
+                               ('continuous', 'SECTION_PROPERTIES_CHANGED'),
+                               ('head-odd', 'SECTION_START_NOT_APPLIED'),
+                               ('header', 'SECTION_REFERENCE_NOT_APPLIED'),
+                               ('footer', 'SECTION_REFERENCE_NOT_APPLIED')]:
+            with self.subTest(case=case):
+                def change(root):
+                    body = root.find(w('body'))
+                    tail = body.find(w('sectPr'))
+                    if case != 'single':
+                        head = deepcopy(tail)
+                        body.find('w:p/w:pPr', NS).append(head)
+                        if case == 'head-odd':
+                            head.find(w('pgSz')).addprevious(LX.Element(w('type'), {w('val'): 'oddPage'}))
+                    if case == 'inherit':
+                        for ref in list(tail):
+                            if ref.tag in (w('headerReference'), w('footerReference')):
+                                tail.remove(ref)
+                    if case in ('header', 'footer'):
+                        first, second = tail.findall(w(case + 'Reference'))
+                        rid = '{%s}id' % R
+                        first.attrib[rid], second.attrib[rid] = second.get(rid), first.get(rid)
+                    kind = 'continuous' if case == 'continuous' else 'nextPage'
+                    tail.find(w('pgSz')).addprevious(LX.Element(w('type'), {w('val'): kind}))
+                rewrite(prepared, edit, change)
+                dest = self.dir / (case + '.hwpx')
+                args = ('roundtrip', edit, '--template', template, '-o', dest, '--verify')
+                if expected is None:
+                    self.assertEqual(self.invoke(*args)['unapplied'], [])
+                    with ZipFile(dest) as z:
+                        self.assertEqual('Contents/section1.xml' in z.namelist(), case != 'single')
+                else:
+                    result = self.invoke(*args, code=1)
+                    self.assertFalse(dest.exists())
+                    self.assertIn(expected, [u['reason'] for u in result['unapplied']])
+                    partial = self.invoke(*args, '--allow-partial')
+                    self.assertIn(expected, [u['reason'] for u in partial['unapplied']])
+
+    def floating_picture_template(self, horizontal, vertical, offsets=('0', '127000'), *, repeat=False):
+        from docx import Document
+        from io import BytesIO
+        source, template = self.dir / 'picture.docx', self.dir / 'picture.hwpx'
+        doc = Document()
+        doc.add_paragraph('Heading')
+        doc.add_paragraph('Editable')
+        inline = doc.add_paragraph().add_run().add_picture(BytesIO(PNG))._inline
+        wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+        inline.tag = wp + 'anchor'
+        inline.attrib.update(dict(simplePos='0', relativeHeight='1', behindDoc='0', locked='0',
+                                  layoutInCell='1', allowOverlap='1'))
+        inline.insert(0, LX.Element(wp + 'simplePos', x='0', y='0'))
+        for index, (axis, ref, offset) in enumerate([('H', horizontal, offsets[0]), ('V', vertical, offsets[1])], 1):
+            position = LX.Element(wp + 'position' + axis, relativeFrom=ref)
+            LX.SubElement(position, wp + 'posOffset').text = offset
+            inline.insert(index, position)
+        inline.find(wp + 'docPr').addprevious(LX.Element(wp + 'wrapNone'))
+        if repeat:
+            second = deepcopy(inline.getparent())
+            second.find('.//' + wp + 'docPr').set('id', '2')
+            second.find('.//' + wp + 'positionV')[0].text = '254000'
+            doc.add_paragraph().add_run()._r.append(second)
+        doc.save(source)
+        self.invoke('docx-to-hwpx', source, '-o', template, '--verify', '--overwrite')
+        return template
+
+    def test_floating_picture_margin_and_paper_origins_are_independent(self):
+        wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+        for horizontal, vertical in [('page', 'page'), ('margin', 'page'), ('page', 'margin'), ('margin', 'margin')]:
+            with self.subTest(horizontal=horizontal, vertical=vertical):
+                template = self.floating_picture_template(horizontal, vertical)
+                pos = xmlpart(template, SECTION).find('.//hp:pic/hp:pos', NS)
+                relative = {'page':'PAPER', 'margin':'PAGE'}
+                self.assertEqual((pos.get('horzRelTo'), pos.get('vertRelTo')), (relative[horizontal], relative[vertical]))
+                prepared = self.dir / 'prepared.docx'
+                self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors', '--verify', '--overwrite')
+                anchor = xmlpart(prepared, MAIN).find('.//' + wp + 'anchor')
+                h, v = [anchor.find(wp + 'position' + axis) for axis in ('H', 'V')]
+                self.assertEqual((h.get('relativeFrom'), v.get('relativeFrom')), (horizontal, vertical))
+                self.assertEqual(h.findtext(wp + 'align'), 'left')
+                self.assertEqual(v.findtext(wp + 'posOffset'), '127000')
+
+    def test_signed_margin_offsets_and_previous_picture_projections(self):
+        from hwp_docx_ai.source_fonts import add_to_package
+        wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+        template = self.floating_picture_template('margin', 'margin', ('-360000', '-127000'))
+        current, prior, output = (self.dir / n for n in ('new.docx', 'old.docx', 'saved.hwpx'))
+        self.invoke('convert', template, '-o', current, '--roundtrip-anchors', '--verify')
+        picture = xmlpart(current, MAIN).find('.//' + wp + 'anchor')
+        for axis, expected in [('H', -2835 * 127), ('V', -127000)]:
+            position = picture.find(wp + 'position' + axis)
+            self.assertEqual(position.get('relativeFrom'), 'margin')
+            self.assertEqual(int(position.findtext(wp + 'posOffset')), expected)
+        for empty_stories in (False, True):
+            with self.subTest(empty_stories=empty_stories), ZipFile(template) as original:
+                engine = Engine(Source(original), True, True, legacy_page_origin=True)
+                engine.convert()
+                add_to_package(engine)
+                embed_anchors(engine, _hash(template.read_bytes()), empty_stories=empty_stories)
+                engine.pkg.save(prior)
+                root = xmlpart(prior, MAIN)
+                first = root.find(w('body') + '/' + w('p'))
+                self.assertEqual(first.find(w('bookmarkStart')) is not None, empty_stories)
+                anchor = root.find('.//' + wp + 'anchor')
+                for axis, expected in [('H', 'left'), ('V', 'top')]:
+                    position = anchor.find(wp + 'position' + axis)
+                    self.assertEqual(position.get('relativeFrom'), 'page')
+                    self.assertEqual(position.findtext(wp + 'align'), expected)
+                self.invoke('roundtrip', prior, '--template', template, '-o', output, '--verify', '--overwrite')
+                self.assertEqual(output.read_bytes(), template.read_bytes())
+                # Force the alignment path, which must compare with the old
+                # baseline and not the new margin-based forward projection.
+                edited = self.dir / 'old-resaved.docx'
+                def change_text(root):
+                    p = next(p for p in root.iter(w('p')) if any(t.text == 'Editable' for t in p.iter(w('t'))))
+                    for mark in list(p.iter(w('bookmarkStart'), w('bookmarkEnd'))):
+                        p.remove(mark)
+                    p.find('.//' + w('t')).text = 'Changed'
+                rewrite(prior, edited, change_text)
+                result = self.invoke('roundtrip', edited, '--template', template, '-o', output, '--verify', '--overwrite')
+                self.assertEqual(result['path'], 'aligned')
+                self.assertEqual(result['unapplied'], [])
+
+    def test_existing_floating_picture_edits_are_reported(self):
+        template = self.floating_picture_template('margin', 'page')
+        prepared, edited = self.dir / 'prepared.docx', self.dir / 'edited.docx'
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors')
+        wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+        for change in ('origin', 'align', 'offset'):
+            with self.subTest(change=change):
+                def move(root):
+                    anchor = root.find('.//' + wp + 'anchor')
+                    if change == 'origin':
+                        anchor.find(wp + 'positionH').set('relativeFrom', 'page')
+                    elif change == 'align':
+                        anchor.find('.//' + wp + 'align').text = 'right'
+                    else:
+                        anchor.find('.//' + wp + 'posOffset').text = '127064'
+                    next(t for t in root.iter(w('t')) if t.text == 'Editable').text = 'Updated'
+                rewrite(prepared, edited, move)
+                dest = self.dir / (change + '.hwpx')
+                args = ('roundtrip', edited, '--template', template, '-o', dest, '--verify')
+                blocked = self.invoke(*args, code=1)
+                self.assertFalse(dest.exists())
+                self.assertEqual([u['reason'] for u in blocked['unapplied']], ['PICTURE_POSITION_NOT_APPLIED'])
+                partial = self.invoke(*args, '--allow-partial')
+                self.assertEqual(partial['fidelity'], 'template_patched_partial')
+                self.assertEqual([u['reason'] for u in partial['unapplied']], ['PICTURE_POSITION_NOT_APPLIED'])
+                self.assertIn('Updated', ''.join(xmlpart(dest, SECTION).itertext()))
+                self.assertEqual(xmlpart(dest, SECTION).find('.//hp:pic/hp:pos', NS).attrib,
+                                 xmlpart(template, SECTION).find('.//hp:pic/hp:pos', NS).attrib)
+
+    def test_existing_floating_crop_is_compared_by_value(self):
+        template = self.floating_picture_template('margin', 'page')
+        cropped, prepared, edited = (self.dir / name for name in ('cropped.hwpx', 'before.docx', 'edit.docx'))
+        def crop(root):
+            pic = root.find('.//hp:pic', NS)
+            pic.find('hp:imgDim', NS).set('dimwidth', '10000')
+            pic.find('hp:imgClip', NS).attrib.update({'left': '1000', 'right': '10000'})
+        rewrite(template, cropped, crop, SECTION)
+        self.invoke('convert', cropped, '-o', prepared, '--roundtrip-anchors')
+        for value in ('10%', '10000', None, '0', '20000', 'omit_zero'):
+            with self.subTest(value=value):
+                def change(root):
+                    rect = root.find('.//{*}srcRect')
+                    self.assertEqual(rect.get('l'), '10000')
+                    if value == 'omit_zero':
+                        for key in ('t', 'b'):
+                            self.assertEqual(rect.attrib.pop(key), '0')
+                    elif value is None:
+                        rect.getparent().remove(rect)
+                    else:
+                        rect.set('l', value)
+                rewrite(prepared, edited, change)
+                dest = self.dir / f'crop-{value}.hwpx'
+                args = ('roundtrip', edited, '--template', cropped, '-o', dest, '--verify')
+                if value == 'omit_zero':
+                    result = self.invoke(*args)
+                    self.assertEqual(result['unapplied'], [])
+                    self.assertNotIn('FORMATTING_CHANGE_NOT_APPLIED', [w['code'] for w in result['warnings']])
+                    self.assertEqual(dest.read_bytes(), cropped.read_bytes())
+                elif value in ('10%', '10000'):
+                    self.assertEqual(self.invoke(*args)['unapplied'], [])
+                else:
+                    blocked = self.invoke(*args, code=1)
+                    self.assertFalse(dest.exists())
+                    partial = self.invoke(*args, '--allow-partial')
+                    for report in (blocked, partial):
+                        self.assertEqual([u['reason'] for u in report['unapplied']], ['PICTURE_CROP_NOT_APPLIED'])
+                self.assertEqual(xmlpart(dest, SECTION).find('.//hp:imgClip', NS).get('left'), '1000')
+
+    def test_existing_floating_orientation_distinguishes_full_turn(self):
+        template = self.floating_picture_template('margin', 'page')
+        prepared, edited = (self.dir / n for n in ('prepared.docx', 'edited.docx'))
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors')
+        for key, value in (('rot', '21600000'), ('flipH', 'false'), ('rot', '-5400000'), ('flipV', 'true')):
+            with self.subTest(key=key, value=value):
+                def change(root):
+                    root.find('.//{*}anchor//{*}xfrm').set(key, value)
+                rewrite(prepared, edited, change)
+                dest = self.dir / f'{key}-{value}.hwpx'
+                args = ('roundtrip', edited, '--template', template, '-o', dest, '--verify')
+                if value in ('21600000', 'false'):
+                    self.assertEqual(self.invoke(*args)['unapplied'], [])
+                else:
+                    blocked = self.invoke(*args, code=1)
+                    self.assertFalse(dest.exists())
+                    partial = self.invoke(*args, '--allow-partial')
+                    for report in (blocked, partial):
+                        item, = report['unapplied']
+                        self.assertEqual(item['reason'], 'PICTURE_TRANSFORM_NOT_APPLIED')
+                        self.assertEqual(item['attributes'], [key])
+                self.assertEqual(dest.read_bytes(), template.read_bytes())
+
+    def test_picture_positions_are_ordered_for_repeated_media(self):
+        template = self.floating_picture_template('margin', 'page', repeat=True)
+        prepared, edited, out = (self.dir / n for n in ('prepared.docx', 'edited.docx', 'out.hwpx'))
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors')
+        def swap(root):
+            embeds = [b.get('{%s}embed' % R) for b in root.iter('{*}blip')]
+            self.assertEqual(len(embeds), 2)
+            self.assertEqual(embeds[0], embeds[1])
+            first, second = [node[0] for node in root.iter('{*}positionV')]
+            self.assertNotEqual(first.text, second.text)
+            first.text, second.text = second.text, first.text
+        rewrite(prepared, edited, swap)
+        blocked = self.invoke('roundtrip', edited, '--template', template, '-o', out, code=1)
+        self.assertFalse(out.exists())
+        self.assertEqual([u['reason'] for u in blocked['unapplied']], ['PICTURE_POSITION_NOT_APPLIED'] * 2)
+
+    def test_existing_picture_resave_ignores_renumbering_and_subunit_rounding(self):
+        template = self.floating_picture_template('margin', 'page')
+        prepared, edited, out = (self.dir / n for n in ('prepared.docx', 'edited.docx', 'out.hwpx'))
+        self.invoke('convert', template, '-o', prepared, '--roundtrip-anchors')
+        wp = '{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}'
+        with ZipFile(prepared) as z:
+            parts = {k: z.read(k) for k in z.namelist()}
+        rels = 'word/_rels/document.xml.rels'
+        relroot = LX.fromstring(parts[rels])
+        rel = next(r for r in relroot if r.get('Type').endswith('/image'))
+        rel.set('Id', 'rIdNew')
+        root = LX.fromstring(parts[MAIN])
+        anchor = root.find('.//' + wp + 'anchor')
+        anchor.find('.//{*}blip').set('{%s}embed' % R, 'rIdNew')
+        anchor.find(wp + 'docPr').set('id', '99')
+        anchor.find(wp + 'simplePos').set('x', '999')
+        anchor.set('{http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing}anchorId', '12345678')
+        zero = anchor.find('.//' + wp + 'align')
+        zero.tag = wp + 'posOffset'
+        zero.text = '-1'
+        anchor.find(wp + 'positionV')[0].text = '127001'
+        parts[MAIN], parts[rels] = LX.tostring(root), LX.tostring(relroot)
+        with ZipFile(edited, 'w') as z:
+            for name, value in parts.items():
+                z.writestr(name, value)
+        result = self.invoke('roundtrip', edited, '--template', template, '-o', out, '--verify')
+        self.assertEqual(result['unapplied'], [])
+        self.assertEqual(out.read_bytes(), template.read_bytes())
+
     def test_nested_shape_bookmark_belongs_only_to_inner_paragraph(self):
         root=LX.Element(w('document')); body=LX.SubElement(root,w('body')); outer=LX.SubElement(body,w('p'))
         run=LX.SubElement(outer,w('r')); box=LX.SubElement(run,w('txbxContent')); inner=LX.SubElement(box,w('p'))

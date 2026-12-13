@@ -120,7 +120,7 @@ def hard_stop_after(node):
     return True
 
 
-def fit_form_height(table, tight=False):
+def fit_form_height(table, tight=False, *, preserve=()):
     # Saved cell heights already include padding. Retain growing rows and
     # glyph sizes while reserving room for Word's end-of-cell paragraph marks.
     h_factor = .82 if tight else .88
@@ -128,6 +128,8 @@ def fit_form_height(table, tight=False):
     line_floor = 185
     mar_factor = .45 if tight else .75
     for row in table.iter(q("w:tr")):
+        if row in preserve:
+            continue
         if any(a.get("behindDoc")=="1" and a.get("layoutInCell")=="1" for a in row.iter(q("wp:anchor"))):
             continue
         props=first(row,"trPr")

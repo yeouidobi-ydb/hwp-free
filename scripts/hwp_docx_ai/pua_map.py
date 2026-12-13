@@ -170,6 +170,8 @@ HANCOM_PUA = dict(zip(range(0xf0000, 0xf0040), (
     "⇐", "⇒", "↳", "↲", "←", "↑", "↓", "↔↕",
     "⤡⤢", "⬅", "⬆", "↓", "↖", "⇖", "⊆", "⊇",
 )))
+# HCR Dotum rounded box and circled Korean seal marker.
+HANCOM_PUA.update({0xf03c5: "▢", 0xf012b: "(인)"})
 HANCOM_PUA.update({0xf0850: "‘", 0xf0851: "’", 0xf0852: "“", 0xf0853: "”",
                    0xf0854: "『", 0xf0855: "』"})
 for _digit in range(10):

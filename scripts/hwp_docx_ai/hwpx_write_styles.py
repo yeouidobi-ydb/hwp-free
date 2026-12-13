@@ -5,13 +5,13 @@ import xml.etree.ElementTree as ET
 
 if __package__:
     from .hwpx_package import _header, _xml, qn
-    from .font_metrics import resolve_face, win_span
+    from .font_metrics import resolve_face, hwpx_line_span as win_span
     from .pua_map import symbol_font_glyphs
     from .hwpx_rt_formatting import (HIGHLIGHTS, HWPUNIT_CHAR_NS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES,
                                      VERT_ALIGNS, shading_color, tab_representable, word_tab_stops)
 else:
     from hwpx_package import _header, _xml, qn
-    from font_metrics import resolve_face, win_span
+    from font_metrics import resolve_face, hwpx_line_span as win_span
     from pua_map import symbol_font_glyphs
     from hwpx_rt_formatting import (HIGHLIGHTS, HWPUNIT_CHAR_NS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES,
                                     VERT_ALIGNS, shading_color, tab_representable, word_tab_stops)
@@ -59,6 +59,7 @@ class StylePool:
         self.document = document
         self.target_font = document.get("target_font")
         self.source_font_restored = 0
+        self.changed_fonts = 0
         self.diagnostics = document.setdefault("diagnostics", [])
         self.root = ET.fromstring(_header(1))
         self.refs = self.root.find(qn("hh", "refList"))
@@ -120,7 +121,25 @@ class StylePool:
             east = val(fonts, "eastAsia", latin)
             refs = node.find(qn("hh", "fontRef"))
             if not self.target_font:
-                for slot in SLOTS: refs.set(slot, self._font(slot, east if slot in ("hangul", "hanja", "japanese") else latin))
+                other = val(fonts, "cs") or latin
+                # A direct face or a resolved non-empty a:ea takes precedence.
+                hangul = val(fonts, "eastAsia") or self.document.get("theme_hangul", {}).get(
+                    val(fonts, "eastAsiaTheme"), east)
+                sid = val(child(rPr, "rStyle"))
+                baseline, originals = self.document.get("source_styles", {}).get(sid, (None, {}))
+                restored = changed = False
+                for slot in SLOTS:
+                    face = (hangul if slot == "hangul" else east if slot in ("hanja", "japanese")
+                            else other if slot == "other" else latin)
+                    if slot in originals:
+                        if face == baseline:
+                            face = originals[slot]
+                            restored = True
+                        else:
+                            changed = True
+                    refs.set(slot, self._font(slot, face))
+                self.source_font_restored += int(restored)
+                self.changed_fonts += int(changed)
             size = integer(val(child(rPr, "sz")), 20)
             node.set("height", str(max(1, size * 50)))
             width = child(rPr, "w")
@@ -275,6 +294,12 @@ class StylePool:
         node = pool[0] if not self.paras else deepcopy(pool[0]); node.set("id", ident)
         if not self.paras: node.find(qn("hh", "align")).set("horizontal", "LEFT")
         if pPr is not None:
+            # pPr already includes the basedOn chain and direct overrides.
+            outline = integer(val(child(pPr, "outlineLvl")), -1)
+            if 0 <= outline <= 8:
+                self._diagnostic({"kind": "degraded_word_feature", "feature": "outlineLvl",
+                                  "source_value": str(outline),
+                                  "resolution": "Word paragraph outline level is not preserved in HWPX."})
             alignment = val(child(pPr, "jc"), default="left")
             node.find(qn("hh", "align")).set("horizontal", {"both":"JUSTIFY", "center":"CENTER", "right":"RIGHT", "distribute":"DISTRIBUTE"}.get(alignment,"LEFT"))
             ind = child(pPr, "ind"); left = integer(val(ind,"left",val(ind,"start",0))); right = integer(val(ind,"right",val(ind,"end",0)))

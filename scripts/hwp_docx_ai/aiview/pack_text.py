@@ -4,16 +4,28 @@ from html import escape
 
 def esc(s):return escape(str(s) if s is not None else "", quote=True)
 
+def _chart_cells(channel):
+    # A category index can occur once per level. Preserve the cached rows in
+    # source order without inventing values for gaps in a parent level.
+    if not channel.get("levels"):
+        return {p["idx"]: esc(p["v"]) for p in channel["points"]}
+    cells = defaultdict(list)
+    for level, points in enumerate(channel["levels"]):
+        for point in points:
+            cells[point["idx"]].append(f'lvl[{level}] ' + esc(point["v"]))
+    return {idx: "<br>".join(labels) for idx, labels in cells.items()}
+
+
 def chart(c):
     out=["<strong>"+esc(c["title"] or c["target"])+"</strong>"]
     for s in c["series"]:
         ch=s["channels"]
         name=" / ".join(p["v"] for p in ch.get("tx",{}).get("points",[]))
         keys=[k for k in ("cat","xVal","val","yVal","bubbleSize") if k in ch]
-        maps={k:{p["idx"]:p["v"] for p in ch[k]["points"]} for k in keys}
+        maps={k:_chart_cells(ch[k]) for k in keys}
         ids=sorted({i for k in keys for i in maps[k]})
         out.append("<table><caption>"+esc(name)+"</caption><thead><tr><th>idx</th>"+ "".join("<th>"+esc(k)+"</th>" for k in keys)+"</tr></thead><tbody>")
-        for i in ids:out.append("<tr><td>"+str(i)+"</td>"+"".join("<td>"+esc(maps[k].get(i))+"</td>" for k in keys)+"</tr>")
+        for i in ids:out.append("<tr><td>"+str(i)+"</td>"+"".join("<td>"+maps[k].get(i, "")+"</td>" for k in keys)+"</tr>")
         out.append("</tbody></table>")
         out.append(" ".join(esc(k+" "+str(ch[k]["format"])) for k in keys if ch[k].get("format")))
     return "\n".join(out)

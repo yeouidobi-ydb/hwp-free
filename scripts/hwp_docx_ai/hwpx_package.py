@@ -1,8 +1,7 @@
 ﻿"""Small, clean 2011 HWPX package builder for future document writers.
 
-No template or source metadata is copied.  Publish uses an exclusive hard link
-from a temporary file in the destination directory, so existing files are not
-replaced and a failed build never exposes a partial destination.
+No template or source metadata is copied. Publish installs a verified temporary
+file beside the destination in one filesystem operation.
 """
 from __future__ import annotations
 
@@ -15,6 +14,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import quote
 from collections.abc import Callable
+
+if __package__:
+    from .filesystem import publish_exclusive, same_path
+else:
+    from filesystem import publish_exclusive, same_path
 
 hh = "http://www.hancom.co.kr/hwpml/2011/head"
 hp = "http://www.hancom.co.kr/hwpml/2011/paragraph"
@@ -194,8 +198,8 @@ class HWPXPackage:
         """Names registered with ``register_part``, in order."""
         return [name for name, _ in self._parts]
 
-    def to_bytes(self, *, header: bytes | None = None) -> bytes:
-        version = ET.Element(qn("hv", "HCFVersion"), tagetApplication="WORDPROCESSOR", major="5", minor="1", micro="1", buildNumber="0", os="1", xmlVersion="1.5", application="", appVersion="")
+    def to_bytes(self, *, header: bytes | None = None, application: str = "") -> bytes:
+        version = ET.Element(qn("hv", "HCFVersion"), tagetApplication="WORDPROCESSOR", major="5", minor="1", micro="1", buildNumber="0", os="1", xmlVersion="1.5", application=application, appVersion="")
         container = ET.Element(qn("ocf", "container"))
         roots = _el(container, "ocf", "rootfiles")
         _el(roots, "ocf", "rootfile", **{"full-path": "Contents/content.hpf", "media-type": "application/hwpml-package+xml"})
@@ -226,7 +230,7 @@ class HWPXPackage:
 
 
 def publish_hwpx(data: bytes, output_path: os.PathLike | str, *, verify: Callable[[Path], object] | None = None,
-                 overwrite: bool = False) -> Path:
+                 overwrite: bool = False, protected: tuple[Path, ...] = ()) -> Path:
     """Verify the staged bytes before atomically creating or replacing the target."""
     target = Path(output_path)
     if not target.parent.is_dir():
@@ -243,10 +247,12 @@ def publish_hwpx(data: bytes, output_path: os.PathLike | str, *, verify: Callabl
             passed = result is True or (isinstance(result, dict) and result.get("ok") is True)
             if not passed:
                 raise ValueError("staged HWPX verification failed")
+        if any(same_path(source, target) for source in protected):
+            raise ValueError("Output must differ from its inputs")
         if overwrite:
             os.replace(staged, target)
         else:
-            os.link(staged, target)
+            publish_exclusive(staged, target)
         return target
     finally:
         staged.unlink(missing_ok=True)

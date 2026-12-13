@@ -14,8 +14,9 @@ class SdkValidation(unittest.TestCase):
         real_is_file = Path.is_file
         def is_file(path):
             return False if path.name == "DocumentFormat.OpenXml.dll" else real_is_file(path)
-        with patch.object(verifier.os, "name", "nt"), patch.object(verifier.shutil, "which", return_value="powershell.exe"), \
+        with patch.object(verifier, "os") as fake_os, patch.object(verifier.shutil, "which", return_value="powershell.exe"), \
              patch.object(Path, "is_file", is_file), patch.object(verifier.subprocess, "run") as run:
+            fake_os.name = "nt"
             result = verifier.sdk_validation("unused.docx")
         run.assert_not_called()
         self.assertTrue(result["skipped"])

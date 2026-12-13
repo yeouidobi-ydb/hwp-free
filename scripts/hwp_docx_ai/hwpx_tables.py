@@ -7,11 +7,13 @@ if __package__:
     from .hwpx_xml import attr, add, elem, first, local, num, signed_num, q, twips, w
     from .hwpx_xml import align_table_border, separate_table, single_page_form
     from .hwp5_ooxml import settle_numeric_cell
+    from .hwpx_native_sum import amount_cells
     from .table_pagination import banner_spacer_rows, form_banner_rows, keep_row_with_next, short_vmerge_rows
 else:
     from hwpx_xml import attr, add, elem, first, local, num, signed_num, q, twips, w
     from hwpx_xml import align_table_border, separate_table, single_page_form
     from hwp5_ooxml import settle_numeric_cell
+    from hwpx_native_sum import amount_cells
     from table_pagination import banner_spacer_rows, form_banner_rows, keep_row_with_next, short_vmerge_rows
 
 
@@ -93,6 +95,141 @@ def background(engine, source, target, width):
             add(frame,"v:fill",type="gradient" if attr(gradient,"type","LINEAR")=="LINEAR" else "gradientRadial",
                 angle=num(gradient,"angle"),color2=colors[-1],colors=stops)
 
+def _position_form(source, table, text_height):
+    """Keep a leading floating form below its inline title without reordering XML."""
+    run = source.getparent()
+    if run is None or local(run) != "run" or table.getprevious() is not None:
+        return
+    host = run.getparent()
+    title = source.getnext()
+    if (host is None or local(host) != "p" or host.findall("{*}run") != [run]
+            or title is None or local(title) != "tbl" or run.findall("{*}tbl") != [source, title]
+            or any(local(n) not in ("secPr", "ctrl", "tbl", "t") or
+                   (local(n) == "t" and ("".join(n.itertext()).strip() or len(n))) for n in run)
+            or any(first(t, "caption") is not None for t in (source, title))):
+        return
+    pos = first(source, "pos")
+    x, y = signed_num(pos, "horzOffset"), signed_num(pos, "vertOffset")
+    height = num(first(source, "sz"), "height")
+    title_height = num(first(title, "sz"), "height")
+    if (attr(pos, "treatAsChar") != "0" or attr(pos, "vertRelTo") != "PARA"
+            or attr(pos, "horzRelTo") != "COLUMN" or attr(pos, "vertAlign") != "TOP"
+            or attr(pos, "horzAlign") != "LEFT" or attr(source, "textWrap") != "TOP_AND_BOTTOM"
+            or attr(first(title, "pos"), "treatAsChar") != "1" or num(title, "rowCnt") != 1
+            or not 0 < title_height <= y or height + y > text_height):
+        return
+    # Limit this to a single form with no following content to pull onto its page.
+    tail = host.getnext()
+    if tail is not None and (local(tail) != "p" or tail.getnext() is not None
+                             or any(len(r) for r in tail.findall("{*}run"))):
+        return
+
+    def line_height(p):
+        line = first(first(p, "linesegarray"), "lineseg")
+        return max(0, num(line, "vertsize") + num(line, "spacing"))
+
+    # Word can grow minimum row heights for cell end marks. Leave one host
+    # line for that growth plus the trailing paragraph, using HWP layout units.
+    budget = text_height - y - line_height(host) - line_height(tail)
+    if budget <= 0:
+        return
+    props = first(table, "tblPr")
+    # The floating x position replaces inline indentation. Word drops both
+    # redundant indentation and explicit default text distances when saving.
+    indent = first(props, "tblInd")
+    if indent is not None:
+        props.remove(indent)
+    anchor = w(props, "tblpPr", vertAnchor="text", tblpX=twips(x), tblpY=twips(y))
+    props.insert(0, anchor)
+    if height > budget:
+        for row in table.findall(q("w:tr")):
+            minimum = first(first(row, "trPr"), "trHeight")
+            if attr(minimum, q("w:hRule")) == "atLeast":
+                value = num(minimum, q("w:val"))
+                minimum.set(q("w:val"), str(max(1, round(value * budget / height))))
+
+
+def _word_full_width_grid(source, host_props, slots, width, available):
+    """Word can align the outer cells' text edges with the body margins.
+
+    Preserve the grid only when the entire excess is accounted for by
+    Word's default 108-twip padding on both edges of every row.
+    """
+    padding = 108 * 5
+    if (not slots or twips(width) != twips(available) + 2 * twips(padding)
+            or width != num(first(source, "sz"), "width") or num(source, "cellSpacing")):
+        return False
+    pos = first(source, "pos")
+    outer = first(source, "outMargin")
+    flowing = (attr(pos, "treatAsChar") == "0" and attr(pos, "flowWithText") == "1"
+               and attr(pos, "vertRelTo") == "PARA" and attr(pos, "horzRelTo") == "COLUMN"
+               and attr(source, "textWrap") == "TOP_AND_BOTTOM" and not num(pos, "vertOffset")
+               and attr(pos, "allowOverlap") == "0" and attr(source, "pageBreak") == "CELL")
+    if ((attr(pos, "treatAsChar") != "1" and not flowing) or attr(pos, "horzAlign").lower() != "left"
+            or num(pos, "horzOffset") or num(outer, "left") or num(outer, "right")):
+        return False
+    if host_props is not None:
+        ind = first(host_props, "ind")
+        offset = num(ind, q("w:left")) + num(ind, q("w:firstLine")) - num(ind, q("w:hanging"))
+        if (attr(first(host_props, "jc"), q("w:val"), "left") in ("center", "right")
+                or offset or num(ind, q("w:right"))):
+            return False
+    for row in slots:
+        if not row:
+            return False
+        for col, side in ((min(row), "left"), (max(row), "right")):
+            cell = row[col][0]
+            margin = first(cell, "cellMargin") if cell.get("hasMargin") == "1" else first(source, "inMargin")
+            if num(margin, side) != padding:
+                return False
+    return True
+
+
+def _compact_merged_rows(table):
+    """Keep empty merge continuations from inflating short form rows.
+
+    The importer supplies a 12 pt minimum for rows without a source height.
+    Word includes the last paragraph gap and the empty continuation's
+    default line box. Only adjust the generated, uniform-height grid.
+    """
+    rows = table.findall(q("w:tr"))
+    if (len(rows) < 10 or table.find(".//" + q("w:vMerge")) is None
+            or any(table.find(".//" + q("w:" + name)) is not None
+                   for name in ("tbl", "drawing", "pict", "textDirection"))):
+        return False
+    for row in rows:
+        height = row.find(q("w:trPr") + "/" + q("w:trHeight"))
+        if (attr(height, q("w:hRule")) != "atLeast" or num(height, q("w:val")) != 240):
+            return False
+    changed = False
+    for tc in table.iter(q("w:tc")):
+        pr = tc.find(q("w:tcPr"))
+        ps = tc.findall(q("w:p"))
+        if pr is None or not ps:
+            continue
+        last = ps[-1]
+        merge = first(pr, "vMerge")
+        if not len(last) and attr(merge, q("w:val")) == "continue":
+            w(pr, "hideMark")
+            w(w(last, "pPr"), "spacing", after=0, line=20, lineRule="exact")
+        else:
+            spacing = last.find(q("w:pPr") + "/" + q("w:spacing"))
+            if spacing is not None and attr(spacing, q("w:lineRule")) == "auto":
+                spacing.set(q("w:after"), "0")
+            elif (attr(merge, q("w:val")) != "continue"
+                  or any(n.tag != q("w:pPr") for n in last)):
+                continue
+        margins = first(pr, "tcMar")
+        for name in ("top", "bottom"):
+            edge = first(margins, name)
+            if attr(edge, q("w:type")) == "dxa" and num(edge, q("w:w")) == 28:
+                # Reserve 0.4 pt of the default 1.4 pt vertical inset. Never
+                # impose an exact height on text or on the row itself.
+                edge.set(q("w:w"), "8")
+        changed = True
+    return changed
+
+
 def table(engine, source, parent, story, depth, host_props=None):
     engine.stats["tables"]+=1
     engine.stats["nested_tables"]+=int(depth>0)
@@ -135,7 +272,8 @@ def table(engine, source, parent, story, depth, host_props=None):
                          else sum(widths[c:c+cs]) for c,(cell,cs,rs,cont) in row.items()) for row in slots),default=0)
         scale=min(1,available/max(1,sum(widths),max_row))
         widths=widths*scale
-    elif sum(widths)>engine.available:
+    elif sum(widths)>engine.available and (resid or not _word_full_width_grid(
+            source,host_props,slots,sum(widths),engine.available)):
         # Full-width tables sometimes include the cell borders in their cached
         # grid. Reserve at most the printable width before adding indentation.
         scale=max(1,engine.available)/sum(widths)
@@ -217,6 +355,7 @@ def table(engine, source, parent, story, depth, host_props=None):
                 box_header_end=ri
                 break
             if h>.15*engine.text_height:break
+    amounts = set() if engine.legacy_form_pagination else amount_cells(source)
     header_open=True
     for ri,cells in enumerate(slots):
         tr=w(t,"tr");rp=w(tr,"trPr")
@@ -236,6 +375,8 @@ def table(engine, source, parent, story, depth, host_props=None):
             if depth==0 and attr(pos,"treatAsChar")=="0" and height>.72*engine.text_height and any(content_height(src) for src,_,_,_ in cells.values()):
                 height=round(.72*engine.text_height)
             w(rp,"trHeight",val=min(31680,twips(height)),hRule="atLeast")
+            if ri<len(rows) and rows[ri] in engine.source_minima:
+                engine.word_minima.add(tr)
         keys=sorted(cells)
         cursor=keys[0] if keys else count
         if cursor:w(rp,"gridBefore",val=cursor)
@@ -262,6 +403,10 @@ def table(engine, source, parent, story, depth, host_props=None):
             if cell.get("hasMargin")=="1" or derived_margin:margins(cp,"tcMar",first(cell,"cellMargin"))
             if direction.startswith("VERTICAL") and not derived_margin:w(cp,"textDirection",val="tbRl")
             if derived_margin and not cont:engine.stats["corrected_cell_directions"]+=1
+            # A fixed column of at most one inch can wrap the last digit in Word.
+            if cell in amounts and 0 < cw <= 1440 and not direction.startswith("VERTICAL"):
+                w(cp,"tcFitText")
+                engine.form_pagination_changed = True
             w(cp,"vAlign",val={"CENTER":"center","BOTTOM":"bottom"}.get(attr(sub,"vertAlign"),"top"))
             if sub is not None and not cont:
                 # Picture anchors use the source layout margin. A derivative's
@@ -288,11 +433,120 @@ def table(engine, source, parent, story, depth, host_props=None):
             keep_row_with_next(tr)
     if inline and not depth and align=="right":
         align_table_border(t,"right")
+    if (inline and not depth and engine.version.get("application") == "hwp-free"
+            and not getattr(engine, "legacy_merged_spacing", False)
+            and _compact_merged_rows(t)):
+        engine.merged_spacing_changed = True
     separate_table(t)
     ratio=num(first(source,"sz"),"height")/max(1,engine.text_height)
     if depth==0 and parent is engine.body and .76<=ratio<=1.08 and single_page_form(t,ratio):
+        if not engine.legacy_form_position:
+            _position_form(source, t, engine.text_height)
         # Compacted only once the following source content is known to start
         # after a page or section break (Engine.blocks).
         engine.form_candidates.append((t,ratio>=.95 and row_count>=25))
     return t
 
+
+
+def _attachment_table(p):
+    """A dedicated line containing one inline table, with no surrounding text."""
+    if p is None or local(p) != 'p':
+        return None
+    nodes = [n for run in p.findall('{*}run') for n in run
+             if local(n) != 't' or len(n) or n.text]
+    if len(nodes) != 1 or local(nodes[0]) != 'tbl':
+        return None
+    source = nodes[0]
+    lines = p.findall('{*}linesegarray/{*}lineseg')
+    if len(lines) != 1 or attr(first(source, 'pos'), 'treatAsChar') != '1':
+        return None
+    return source, lines[0]
+
+
+def fit_attachment_page(p, table, page):
+    """Use saved one-page geometry for isolated attachment frames."""
+    pair = _attachment_table(p)
+    if not pair or page <= 0 or p.get('pageBreak') == '1':
+        return False
+    src, line = pair
+    y, size = num(line, 'vertpos', -1), num(line, 'vertsize')
+    if y < 0 or not .9*page <= num(first(src, 'sz'), 'height') <= size <= page-y:
+        return False
+    after = p.getnext()
+    if after is not None and after.get('pageBreak') != '1':
+        return False
+    if y == 0:
+        return _fit_picture_row(src, table, page)
+    # Word otherwise spends a full extra line on the empty page-break host
+    # before a title table. At EOF it also synthesizes a full end paragraph.
+    title = p.getprevious()
+    header = _attachment_table(title)
+    if not header or title.get('pageBreak') != '1':
+        return False
+    source_title, title_line = header
+    if (num(title_line, 'vertpos', -1) != 0 or not 0 < num(title_line, 'vertsize') <= y
+            or num(source_title, 'rowCnt') != 1 or num(src, 'rowCnt') != 1 or num(src, 'colCnt') != 1):
+        return False
+    gap = table.getprevious()
+    if gap is None or gap.tag != q('w:p') or len(gap) != 1 or first(gap, 'pPr') is None:
+        return False
+    word_title = gap.getprevious()
+    if word_title is None or word_title.tag != q('w:tbl'):
+        return False
+    host = word_title.getprevious()
+    if host is None or host.tag != q('w:p') or len(host) != 1:
+        return False
+    props = first(host, 'pPr')
+    spacing = first(props, 'spacing')
+    if (spacing is None or first(props, 'numPr') is not None or first(props, 'sectPr') is not None
+            or attr(first(props, 'pageBreakBefore'), q('w:val')) != '1'):
+        return False
+    spacing.attrib.update({q('w:line'): '1', q('w:lineRule'): 'exact',
+                           q('w:before'): '0', q('w:after'): '0'})
+    if after is None:
+        end = elem('w:p')
+        w(w(end, 'pPr'), 'spacing', before=0, after=0, line=1, lineRule='exact')
+        table.addnext(end)
+    return True
+
+
+def _fit_picture_row(source, table, page):
+    # A wide floating image in a full-width final cell can push the preceding
+    # rows out of place when Word wraps it outside the cell. The source's
+    # picture-only line already contributes to the saved minimum row height.
+    rows = source.findall('{*}tr')
+    if len(rows) < 2 or len(rows[-1].findall('{*}tc')) != 1:
+        return False
+    cell = first(rows[-1], 'tc')
+    full = num(first(cell, 'cellSz'), 'height')
+    width = num(first(cell, 'cellSz'), 'width')
+    if not (.75*page < full < page and width > 0 and
+            num(first(cell, 'cellSpan'), 'colSpan') == num(source, 'colCnt')):
+        return False
+    paras = cell.findall('{*}subList/{*}p')
+    if len(paras) < 2 or any(t.text for t in paras[0].iter('{*}t')):
+        return False
+    pics = paras[0].findall('{*}run/{*}pic')
+    if len(pics) != 1 or pics[0].get('textWrap') != 'SQUARE':
+        return False
+    pos, size = first(pics[0], 'pos'), first(pics[0], 'sz')
+    if (attr(pos, 'flowWithText') != '1' or attr(pos, 'treatAsChar') != '0'
+            or attr(pos, 'horzRelTo') != 'PARA' or attr(pos, 'vertRelTo') != 'PARA'
+            or not .98*width <= num(size, 'width') <= width):
+        return False
+    lines = [p.find('{*}linesegarray/{*}lineseg') for p in paras]
+    reserve = num(lines[0], 'vertsize')
+    if (not 0 < reserve <= .02*page or num(lines[0], 'vertpos', -1) != 0
+            or num(lines[1], 'vertpos', -1) != num(size, 'height')
+            or any(x is None or num(x, 'vertpos') + num(x, 'vertsize') > full-reserve for x in lines)):
+        return False
+    row = table.findall(q('w:tr'))[-1]
+    anchors = list(row.iter(q('wp:anchor')))
+    height = first(first(row, 'trPr'), 'trHeight')
+    if (len(anchors) != 1 or anchors[0].get('layoutInCell') != '0'
+            or attr(height, q('w:hRule')) != 'atLeast' or num(height, q('w:val')) != twips(full)):
+        return False
+    anchors[0].set('layoutInCell', '1')
+    height.set(q('w:val'), str(twips(full-reserve)))
+    return True

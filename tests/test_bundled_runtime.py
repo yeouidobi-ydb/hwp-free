@@ -34,7 +34,7 @@ class Activate(unittest.TestCase):
 
     def test_existing_runtime_directory_is_put_on_the_path(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "runtime" / "cp312-win-amd64"
+            root = Path(tmp).resolve() / "runtime" / "cp312-win-amd64"
             root.mkdir(parents=True)
             _, stub, add_dll = self.activate(Path(tmp))
             self.assertIn(str(root), stub.path)

@@ -82,6 +82,99 @@ class HwpxPagination(unittest.TestCase):
         index = max(i for i, n in enumerate(body) if n.tag == q("w:tbl"))
         return [n for n in list(body)[index + 1:] if n.tag == q("w:p")]
 
+    def test_floating_form_below_inline_title(self):
+        def render(height=63000, inline=1, offset=4000, suffix=""):
+            form = (f'<tbl textWrap="TOP_AND_BOTTOM" colCnt="1" rowCnt="2">'
+                    f'<sz width="4000" height="{height}"/>'
+                    f'<pos treatAsChar="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" '
+                    f'horzAlign="LEFT" horzOffset="15" vertOffset="{offset}"/>'
+                    f'<tr>{cell(0, "Form", height//2)}</tr><tr>{cell(1, "귀하", height//2)}</tr></tbl>')
+            title = (f'<tbl colCnt="1" rowCnt="1"><sz width="4000" height="3000"/>'
+                     f'<pos treatAsChar="{inline}"/><tr>{cell(0, "Title", 3000)}</tr></tbl>')
+            section = (f'<sec xmlns="{P}"><p><run>{form}{title}</run>{seg(0, 3000, 500)}</p>'
+                       f'<p><run>{suffix}</run>{seg(67000)}</p></sec>')
+            root = self.convert(section, f"form-{height}-{inline}-{offset}-{bool(suffix)}")
+            tables = root.find(q("w:body")).findall(q("w:tbl"))
+            self.assertEqual(["".join(t.itertext(q("w:t"))) for t in tables], ["Form귀하", "Title"])
+            self.assertIsNone(tables[1].find(".//" + q("w:tblpPr")))
+            return tables[0]
+
+        form = render()
+        anchor = form.find(".//" + q("w:tblpPr"))
+        self.assertEqual(dict(anchor.attrib), {
+            q("w:vertAnchor"): "text", q("w:tblpY"): "800", q("w:tblpX"): "3"})
+        self.assertIsNone(form.find(".//" + q("w:tblInd")))
+        # Default page height 70000 less offset, one host line and the final blank.
+        for table, expected in [(form, 6150), (render(height=58000), 5800)]:
+            self.assertEqual(len(list(table.iter(q("w:trHeight")))), 2)
+            for row in table.iter(q("w:trHeight")):
+                self.assertEqual(row.get(q("w:hRule")), "atLeast")
+                self.assertEqual(int(row.get(q("w:val"))), expected)
+        for table in (render(inline=0), render(offset=2000), render(height=68000),
+                      render(suffix="<t>More</t>")):
+            self.assertIsNone(table.find(".//" + q("w:tblpPr")))
+
+    def test_saved_forms_keep_projection_and_underline_semantics(self):
+        from hwp_docx_ai.converter_hwpx import Engine
+        from hwp_docx_ai.hwpx_package import HWPXPackage, minimal_section
+        from hwp_docx_ai.hwpx_roundtrip import _hash, embed_anchors, roundtrip
+        from hwp_docx_ai.hwpx_xml import Source
+        from hwp_docx_ai.source_fonts import add_to_package
+
+        source = self.dir / "form.hwpx"
+        root = etree.fromstring(minimal_section())
+        run = root.find("{*}p/{*}run")
+        ns = etree.QName(run).namespace
+        for idx, (height, text) in enumerate(((60000, "귀하"), (2500, "Title"))):
+            table = (f'<tbl xmlns="{ns}" id="{idx}" textWrap="TOP_AND_BOTTOM" colCnt="1" rowCnt="1">'
+                     f'<sz width="4000" height="{height}"/><pos treatAsChar="{idx}" vertRelTo="PARA" '
+                     f'horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="4000"/>'
+                     f'<tr>{cell(0, text, height)}</tr></tbl>')
+            run.append(etree.fromstring(table))
+        pkg = HWPXPackage()
+        pkg.register_section(etree.tostring(root), index=0)
+        pkg.publish(source)
+        for old_color, old_position in [(True, True), (True, False), (False, False)]:
+            with self.subTest(color=old_color, position=old_position), ZipFile(source) as z:
+                engine = Engine(Source(z), True, True, legacy_underline_color=old_color,
+                                legacy_form_position=old_position)
+                engine.convert()
+                add_to_package(engine)
+                embed_anchors(engine, _hash(source.read_bytes()))
+                dest = self.dir / f"form-{old_color}-{old_position}.docx"
+                engine.pkg.save(dest)
+                with ZipFile(dest) as doc:
+                    main = etree.fromstring(doc.read("word/document.xml"))
+                    self.assertEqual(next(main.iter(q("w:tblpPr")), None) is None, old_position)
+                    styles = etree.fromstring(doc.read("word/styles.xml"))
+                    disabled = [u for u in styles.iter(q("w:u")) if u.get(q("w:val")) == "none"]
+                    self.assertTrue(disabled)
+                    for line in disabled:
+                        self.assertEqual(q("w:color") in line.attrib, old_color)
+                out = dest.with_suffix(".hwpx")
+                result = roundtrip(dest, source, out)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(source.read_bytes(), out.read_bytes())
+
+        # An actual coloured underline must retain both its line and colour.
+        active = self.dir / "active.hwpx"
+        with ZipFile(source) as src, ZipFile(active, "w") as dst:
+            for part in src.infolist():
+                data = src.read(part)
+                if part.filename == "Contents/header.xml":
+                    head = etree.fromstring(data)
+                    line = next(head.iter("{*}underline"))
+                    line.set("type", "BOTTOM")
+                    line.set("color", "#AA3322")
+                    data = etree.tostring(head)
+                dst.writestr(part, data)
+        dest = active.with_suffix(".docx")
+        convert_to_docx(active, dest)
+        with ZipFile(dest) as doc:
+            styles = etree.fromstring(doc.read("word/styles.xml"))
+            self.assertTrue(any(u.get(q("w:val")) == "single" and u.get(q("w:color")) == "AA3322"
+                                for u in styles.iter(q("w:u"))))
+
     def test_banner_spacer_is_kept_with_content(self):
         rows = self.rows(self.convert(build_section()))
         for row in rows[:2]:

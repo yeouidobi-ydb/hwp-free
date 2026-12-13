@@ -421,6 +421,35 @@ class HumanWordEdits(unittest.TestCase):
         p.append(ET.Element(w('commentRangeEnd'), {w('id'): ident}))
         ET.SubElement(ET.SubElement(p, w('r')), w('commentReference'), {w('id'): ident})
 
+    def test_comment_reply_and_done_warnings_when_restoring_memos(self):
+        first, second = self.replace_cell('개요', [[('항목 하나', [])], [('항목 둘', [])]])
+        self.add_comment(first, '7')
+        self.add_comment(second, '8')
+        comments = ET.fromstring(self.parts['word/comments.xml'])
+        comments.append(deepcopy(comments[0]))
+        comments[1].set(w('id'), '8')
+        comments[1].find('.//' + w('t')).text = '의견 둘'
+        for comment, pid in zip(comments, ('00000001', '00000002')):
+            comment.find(w('p')).set('{http://schemas.microsoft.com/office/word/2010/wordml}paraId', pid)
+        self.parts['word/comments.xml'] = ET.tostring(comments)
+        part = 'word/commentsExtended.xml'
+        self.add_part(part, '', 'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml',
+                      'http://schemas.microsoft.com/office/2011/relationships/commentsExtended', 'commentsExtended.xml')
+        for done, reply in (('0', False), ('1', False), ('on', False), ('0', True), ('true', True)):
+            with self.subTest(done=done, reply=reply):
+                parent = ' w15:paraIdParent="00000001"' if reply else ''
+                self.parts[part] = (
+                    '<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">'
+                    f'<w15:commentEx w15:paraId="00000001" w15:done="{done}"/>'
+                    f'<w15:commentEx w15:paraId="00000002"{parent}/></w15:commentsEx>').encode()
+                result = self.published()
+                codes = [warning['code'] for warning in result['warnings']]
+                self.assertEqual(codes.count('MEMO_DONE_STATE_NOT_APPLIED'), int(done != '0'))
+                self.assertEqual(codes.count('MEMO_REPLY_THREAD_NOT_APPLIED'), int(reply))
+                self.assertEqual(self.cell_paragraphs('개요'), ['항목 하나', '항목 둘'])
+                memos = [b for b in self.output_cell('개요').iter(hp('fieldBegin')) if b.get('type') == 'MEMO']
+                self.assertEqual([''.join(t.text or '' for t in b.iter(hp('t'))) for b in memos], ['의견 하나', '의견 둘'])
+
     def test_link_in_an_inserted_paragraph(self):
         link = self.add_part(None, '', '', R + '/hyperlink', 'https://example.com/spec', external=True)
         made = self.replace_cell('개요', [[('가', [])], [('나', [])], [('다', [])], [('규격: ', [])]])

@@ -54,6 +54,25 @@ class Additions:
         self._res = None
         self._header = None
         self.used = False
+        self._without_page_break = {}
+
+    def clear_inherited_page_break(self, p):
+        """Separate a plain clone from the prototype's page-start style."""
+        ident = p.get('paraPrIDRef')
+        if ident is None or p.get('pageBreak') == '1':
+            return
+        if ident not in self._without_page_break:
+            try:
+                base = self.header._find('paraProperties', 'paraPr', ident)
+            except KeyError:
+                return
+            setting = base.find('{http://www.hancom.co.kr/hwpml/2011/head}breakSetting')
+            target = ident
+            if setting is not None and setting.get('pageBreakBefore') in ('1', 'true', 'on'):
+                target = self.header.ensure_para_pr(ident, {'page_break_before': False})
+                self.used = True
+            self._without_page_break[ident] = target
+        p.set('paraPrIDRef', self._without_page_break[ident])
 
     @property
     def res(self):

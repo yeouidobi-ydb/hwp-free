@@ -29,11 +29,13 @@ from lxml import etree
 
 if __package__:
     from .hwpx_rt_formatting import (ALIGNMENTS, HIGHLIGHTS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES, W,
-                                     _Sheet, _effective, _own_runs, border_line_type, border_width, shading_color)
+                                     _Sheet, _effective, _own_runs, border_line_type, border_width, shading_color,
+                                     word_font_identity)
     from .font_metrics import resolve_face
 else:
     from hwpx_rt_formatting import (ALIGNMENTS, HIGHLIGHTS, TAB_LEADERS, TAB_TYPES, UNDERLINE_SHAPES, W,
-                                    _Sheet, _effective, _own_runs, border_line_type, border_width, shading_color)
+                                    _Sheet, _effective, _own_runs, border_line_type, border_width, shading_color,
+                                    word_font_identity)
     from font_metrics import resolve_face
 
 MAIN = "word/document.xml"
@@ -202,9 +204,9 @@ def _font_value(values, ch):
     fonts = values.get("font") or {}
     east = ("ᄀ" <= ch <= "ᇿ" or "　" <= ch <= "鿿" or "가" <= ch <= "힯"
             or "豈" <= ch <= "﫿")
-    face = fonts.get("eastAsia" if east else "ascii") or fonts.get("hAnsi")
+    face = word_font_identity(fonts.get("eastAsia" if east else "ascii") or fonts.get("hAnsi"))
     try:
-        return resolve_face(face) if face else face   # the forward converter substitutes faces
+        return word_font_identity(resolve_face(face)) if face else face
     except Exception:   # unknown registry state: compare names as written
         return face
 
