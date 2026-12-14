@@ -111,6 +111,9 @@ class Engine:
                  legacy_underline_color=False,legacy_form_position=False,legacy_form_pagination=False,
                  legacy_split_links=False,legacy_inline_rotation=False,fallback_line_metrics=False,
                  legacy_inline_cell_padding=False):
+        self.legacy_layout=False
+        self.layout_changed=False
+        self.page_records=[]
         self.legacy_inline_rotation=legacy_inline_rotation
         self.inline_rotation_changed=False
         self.legacy_inline_cell_padding=legacy_inline_cell_padding
@@ -214,6 +217,8 @@ class Engine:
                 track=parent is self.body and el in self.final_body_record_targets
                 clear_story=not (story.fields or story.deleted or story.inserted or story.mark) if track else False
                 self.paragraph(el,parent,story,depth)
+                if parent is self.body and len(self.src.sections)==1 and not self.legacy_layout:
+                    self.page_records.append((el, parent[start:]))
                 if (lines and not self.legacy_form_pagination and len(parent)>start
                         and parent[-1].tag==q("w:tbl") and len(self.src.sections)==1):
                     if fit_attachment_page(el,parent[-1],self.text_height):
@@ -875,6 +880,11 @@ class Engine:
                     ref=next((n for n in self.section.findall(q("w:"+kind+"Reference")) if n.get(q("w:type"))==typ),None)
                     if ref is not None:previous_headers[kind,typ]=deepcopy(ref)
             self.fit_forms()
+            if __package__:
+                from .hwpx_form_layout import fit_pages
+            else:
+                from hwpx_form_layout import fit_pages
+            fit_pages(self)
             if self.final_body_records is not None:self.compact_final_table_blanks(root)
         if self.thread_fields or "META-INF/hwp-free-comment-threads-v1.json" in self.src.z.namelist():
             if __package__:

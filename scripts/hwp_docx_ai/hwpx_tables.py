@@ -397,6 +397,15 @@ def table(engine, source, parent, story, depth, host_props=None):
             if cs>1:w(cp,"gridSpan",val=cs)
             if rs>1:w(cp,"vMerge",val="continue" if cont else "restart")
             engine.styles.borders(cp,cell.get("borderFillIDRef"),"tcBorders")
+            # Interior edges of one vertical merge are not visible, but
+            # Word allocates space for a repeated double bottom border.
+            if (rs > 1 and ri + 1 < len(slots) and c in slots[ri+1]
+                    and slots[ri+1][c][0] is cell and not getattr(engine, "legacy_layout", False)):
+                edge=first(first(cp,"tcBorders"),"bottom")
+                if attr(edge,q("w:val"))=="double" and num(edge,q("w:sz"))>=8:
+                    edge.set(q("w:val"),"single")
+                    edge.set(q("w:sz"),"3")
+                    engine.layout_changed=True
             sub=first(cell,"subList")
             direction=attr(sub,"textDirection")
             derived_margin=engine.derivative and cell.get("hasMargin")=="0" and direction=="VERTICAL"

@@ -1281,6 +1281,7 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                 from resource_guard import guarded_conversion
             has_sums = False
             legacy_underline_color = legacy_form_position = False
+            legacy_layout = layout_changed = False
             legacy_form_pagination = pagination_changed = False
             legacy_split_links = grouped_hyperlinks = False
             legacy_inline_rotation = inline_rotation_changed = False
@@ -1288,9 +1289,9 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
             legacy_merged_spacing = merged_spacing_changed = False
             used_measured_line_metrics = False
             @guarded_conversion
-            def regenerate(legacy=False, source_fonts=True, old_projection=False, empty_stories=True,
+            def project(legacy=False, source_fonts=True, old_projection=False, empty_stories=True,
                            legacy_page_origin=False, legacy_labels=False, fallback_line_metrics=False):
-                nonlocal has_sums, pagination_changed, grouped_hyperlinks, inline_rotation_changed
+                nonlocal has_sums, pagination_changed, grouped_hyperlinks, inline_rotation_changed, layout_changed
                 nonlocal used_measured_line_metrics, inline_cell_padding_changed, merged_spacing_changed
                 with ZipFile(io.BytesIO(raw_template)) as original:
                     budget.zip_directory(original)
@@ -1309,8 +1310,10 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                                   legacy_inline_rotation=legacy_inline_rotation,
                                   legacy_inline_cell_padding=legacy_inline_cell_padding,
                                   fallback_line_metrics=fallback_line_metrics)
+                    engine.legacy_layout = legacy_layout
                     engine.legacy_merged_spacing = legacy_merged_spacing
                     engine.convert()
+                    layout_changed = engine.layout_changed
                     merged_spacing_changed |= getattr(engine, 'merged_spacing_changed', False)
                     if not fallback_line_metrics:
                         used_measured_line_metrics = engine.styles.used_measured_line_metrics
@@ -1331,7 +1334,6 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                     package={n:_part_bytes(engine.pkg,n) for n in names}
                     projection=json.loads(base64.b64decode(root.text or '',validate=True),object_pairs_hook=no_duplicates)
                     return projection, package, engine.has_page_origin
-            expected, expected_parts, has_page_origin=regenerate()
             canonical=lambda value: json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'))
             def same_projection(candidate):
                 # Namespace prefixes and declarations are serializer state,
@@ -1346,6 +1348,21 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                 data=decoder.decompress(raw,64*1024*1024+1)
                 if len(data)>64*1024*1024 or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail: return False
                 return _projection_canonical(_parse(baseline_data))==_projection_canonical(_parse(data))
+            def regenerate(**options):
+                # The table layout policy is independent of older projection
+                # flags. Try both for each historical export, never carrying
+                # a failed fallback into the next candidate.
+                nonlocal legacy_layout
+                legacy_layout = False
+                current = project(**options)
+                if layout_changed and not same_projection(current[0]):
+                    legacy_layout = True
+                    previous = project(**options)
+                    if same_projection(previous[0]):
+                        return previous
+                    legacy_layout = False
+                return current
+            expected, expected_parts, has_page_origin = regenerate()
             # Rebuild legacy layouts from the template. Only a complete
             # matching projection can select any of these older behaviours.
             from itertools import product
@@ -1560,7 +1577,7 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                 stories['__docx__']=parts   # stage D/E: pictures, numbering and styles of the edited DOCX
                 return _aligned(raw_template,baseline_data,main_bytes,expected_parts,relmaps,
                                 manifest['anchors'],package_issues,allow_partial,stories,apply_picture_edits,
-                                legacy_form_pagination=legacy_form_pagination)
+                                legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout)
             except Exception as exc:
                 return _aligned_failure(exc)
         def aligned_outcome(aligned,legacy_issues):
@@ -1849,7 +1866,7 @@ def _format_edits(baseline_norm, current_norm, names, expected_parts, parts):
 
 
 def _aligned(raw_template, baseline_data, main_bytes, expected_parts, relmaps, records, package_issues,
-             allow_partial, story_parts=None, apply_picture_edits=False, *, legacy_form_pagination=False):
+             allow_partial, story_parts=None, apply_picture_edits=False, *, legacy_form_pagination=False, legacy_layout=False):
     if __package__:
         from .hwpx_align import run_aligned, AlignmentUnavailable
     else:
@@ -1859,7 +1876,7 @@ def _aligned(raw_template, baseline_data, main_bytes, expected_parts, relmaps, r
                            expected_parts=expected_parts, relmaps=relmaps, records=records,
                            package_issues=package_issues, allow_partial=allow_partial, parse=_parse,
                            story_parts=story_parts, apply_picture_edits=apply_picture_edits,
-                           legacy_form_pagination=legacy_form_pagination)
+                           legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout)
     except AlignmentUnavailable as exc:
         if exc.reason and exc.items:
             # Content the alignment path cannot read: refuse in both modes rather

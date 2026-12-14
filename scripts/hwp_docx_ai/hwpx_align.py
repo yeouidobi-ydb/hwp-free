@@ -2831,7 +2831,7 @@ def _table_height(table):
 
 # --------------------------------------------------------------------------- conservation gate
 
-def reconvert_package(data, *, legacy_form_pagination=False):
+def reconvert_package(data, *, legacy_form_pagination=False, legacy_layout=False):
     """Forward-convert output HWPX bytes once; return every part of the DOCX as {name: bytes}.
 
     One conversion serves the content gate and the Stage F gates (formatting,
@@ -2852,6 +2852,7 @@ def reconvert_package(data, *, legacy_form_pagination=False):
     def run():
         with ZipFile(io.BytesIO(data)) as archive:
             engine = Engine(Source(archive), True, True, legacy_form_pagination=legacy_form_pagination)
+            engine.legacy_layout = legacy_layout
             engine.convert()
             names = set(engine.pkg.trees) | set(engine.pkg.parts)
             return {name: _part_bytes(engine.pkg, name) for name in names}
@@ -5286,7 +5287,7 @@ def run_aligned(**kwargs):
 
 def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, relmaps, records,
                  package_issues, allow_partial, parse, story_parts=None, skip_format=None, apply_picture_edits=False,
-                 legacy_form_pagination=False):
+                 legacy_form_pagination=False, legacy_layout=False):
     if __package__:
         from .hwpx_xml import Source
     else:
@@ -5489,7 +5490,12 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
             data = row_height_bindings.save(data, roots, minima)
         # Match the fully validated baseline generator, including whether it
         # adds a final paragraph after a full-page attachment table.
-        out_parts = reconvert_package(data, legacy_form_pagination=True) if legacy_form_pagination else reconvert_package(data)
+        options = {}
+        if legacy_form_pagination:
+            options["legacy_form_pagination"] = True
+        if legacy_layout:
+            options["legacy_layout"] = True
+        out_parts = reconvert_package(data, **options)
         output_view = document_view(normalize(parse(out_parts[MAIN])))
         if marks.get('sections'):
             # The current view has its section breaks taken out (F3); compare like with like.
