@@ -325,6 +325,8 @@ class Engine:
         arrange_blocks(el,bool(heading))
         runs=el.findall("{*}run")
         key0=next((r.get("charPrIDRef") for r in runs if r.find("{*}t") is not None),runs[0].get("charPrIDRef") if runs else None)
+        text_keys=[r.get("charPrIDRef") for r in runs
+                   if any("".join(t.itertext()) for t in r.findall("{*}t"))]
         current=None;emitted=False
         # A table and the next page's form title can occupy two layout lines
         # of the same source paragraph, both at the top of their own pages.
@@ -339,7 +341,7 @@ class Engine:
             nonlocal current,emitted
             if current is None:
                 current=w(parent,"p");pr=deepcopy(base);current.append(pr)
-                self.styles.calibrate(pr,el.get("paraPrIDRef"),key0)
+                self.styles.calibrate(pr,el.get("paraPrIDRef"),key0,text_keys,el.get("styleIDRef"))
                 if parent.tag==q("w:tc") and not heading:
                     ind=first(pr,"ind")
                     if ind is not None and int(ind.get(q("w:left"),0))>.75*self.available/5:

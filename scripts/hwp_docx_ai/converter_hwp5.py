@@ -849,6 +849,7 @@ class Engine:
                 first=False
             return p
         leading_list_text=bool(shape_def.get("heading"))
+        previous_host_float=False
         for token_index,(typ,val,cs) in enumerate(items):
             if typ=="text":
                 target=link if link is not None else current()
@@ -891,7 +892,7 @@ class Engine:
                         pp=add(spacer,"w:pPr")
                         if page_break_pending:
                             add(pp,"w:pageBreakBefore")
-                        add(pp,"w:spacing",before=0,after=0,line=1 if page_break_pending else 20,lineRule="exact")
+                        add(pp,"w:spacing",before=0,after=0,line=1 if page_break_pending or previous_host_float else 20,lineRule="exact")
                         page_break_pending=False
                         add(add(pp,"w:rPr"),"w:sz",val=2)
                     inline_indent=0
@@ -904,6 +905,8 @@ class Engine:
                             if k!="text" or spaces.strip(" ") or ci>=len(self.info.chars):break
                             inline_indent+=len(spaces)*self.info.chars[ci]["size"]/2
                     table(self,parent,val,part,width,depth,shape_def.get("align",0),inline_indent)
+                    previous_host_float=(len(parent)>0 and parent[-1].tag==q("w:tbl") and
+                                         parent[-1].find(q("w:tblPr")+"/"+q("w:tblpPr")) is not None)
                     p=link=None
                     emitted_block=True
                 elif cid=="pgnp" and body:

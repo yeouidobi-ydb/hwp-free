@@ -149,6 +149,62 @@ def _position_form(source, table, text_height):
                 minimum.set(q("w:val"), str(max(1, round(value * budget / height))))
 
 
+def _position_float(engine, source, table, depth, parent):
+    """Map explicitly positioned, single-page floating tables when representable."""
+    pos = first(source, "pos")
+    if attr(pos, "treatAsChar") != "0" or first(first(table, "tblPr"), "tblpPr") is not None:
+        return
+    x, y = signed_num(pos, "horzOffset"), signed_num(pos, "vertOffset")
+    # Top-and-bottom zero-offset tables commonly express pagination, not a float.
+    # Square wrapping with an explicit anchor and offsets expresses placement.
+    if not x and not y and (attr(source, "textWrap") != "SQUARE" or
+                            any(pos.get(key) is None for key in
+                                ("horzRelTo", "vertRelTo", "horzOffset", "vertOffset"))):
+        return
+    if getattr(engine, "legacy_layout", False) or getattr(engine, "legacy_float_spacing", False):
+        return
+    hrel = {"PAPER": "page", "PAGE": "margin", "COLUMN": "text", "PARA": "text"}
+    vrel = {"PAPER": "page", "PAGE": "margin", "PARA": "text"}
+    ha = {"LEFT": "left", "CENTER": "center", "RIGHT": "right"}
+    va = {"TOP": "top", "CENTER": "center", "BOTTOM": "bottom"}
+    hr, vr = attr(pos, "horzRelTo"), attr(pos, "vertRelTo")
+    halign, valign = attr(pos, "horzAlign"), attr(pos, "vertAlign")
+    height = num(first(source, "sz"), "height")
+    outer = first(source, "outMargin")
+    margins = {side: signed_num(outer, side) for side in ("left", "right", "top", "bottom")}
+    supported = (depth == 0 and parent is engine.body and hr in hrel and vr in vrel and halign in ha and valign in va
+                 and (not x or halign == "LEFT") and (not y or valign == "TOP")
+                 and attr(source, "textWrap") == "SQUARE"
+                 and attr(source, "textFlow", "BOTH_SIDES") == "BOTH_SIDES"
+                 and attr(pos, "flowWithText", "1") == "1"
+                 and attr(pos, "allowOverlap", "0") in ("0", "1")
+                 and height > 0 and height + max(0, y) <= engine.text_height
+                 and all(value >= 0 for value in margins.values()))
+    if not supported:
+        engine.notice("unsupported_floating_table_placement",
+                      "Floating table placement cannot be represented safely; retained inline layout", "warning")
+        return
+    if hr == "PARA":
+        engine.notice("floating_table_paragraph_anchor_approximated",
+                      "Word table positioning uses the text area for a paragraph-relative horizontal anchor", "warning")
+    props = first(table, "tblPr")
+    indent = first(props, "tblInd")
+    if indent is not None:
+        props.remove(indent)
+    args = {"horzAnchor": hrel[hr], "vertAnchor": vrel[vr]}
+    args["tblpX" if x else "tblpXSpec"] = twips(x) if x else ha[halign]
+    args["tblpY" if y else "tblpYSpec"] = twips(y) if y else va[valign]
+    for side, name in (("left", "leftFromText"), ("right", "rightFromText"),
+                       ("top", "topFromText"), ("bottom", "bottomFromText")):
+        args[name] = twips(margins[side])
+    anchor = w(props, "tblpPr", **args)
+    props.insert(0, anchor)
+    overlap = w(props, "tblOverlap", val="overlap" if attr(pos, "allowOverlap") == "1" else "never")
+    props.insert(1, overlap)
+    engine.layout_changed = True
+    engine.float_spacing_changed = True
+
+
 def _word_full_width_grid(source, host_props, slots, width, available):
     """Word can align the outer cells' text edges with the body margins.
 
@@ -454,6 +510,7 @@ def table(engine, source, parent, story, depth, host_props=None):
         # Compacted only once the following source content is known to start
         # after a page or section break (Engine.blocks).
         engine.form_candidates.append((t,ratio>=.95 and row_count>=25))
+    _position_float(engine, source, t, depth, parent)
     return t
 
 

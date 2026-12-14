@@ -2831,7 +2831,7 @@ def _table_height(table):
 
 # --------------------------------------------------------------------------- conservation gate
 
-def reconvert_package(data, *, legacy_form_pagination=False, legacy_layout=False):
+def reconvert_package(data, *, legacy_form_pagination=False, legacy_layout=False, legacy_float_spacing=False):
     """Forward-convert output HWPX bytes once; return every part of the DOCX as {name: bytes}.
 
     One conversion serves the content gate and the Stage F gates (formatting,
@@ -2853,6 +2853,7 @@ def reconvert_package(data, *, legacy_form_pagination=False, legacy_layout=False
         with ZipFile(io.BytesIO(data)) as archive:
             engine = Engine(Source(archive), True, True, legacy_form_pagination=legacy_form_pagination)
             engine.legacy_layout = legacy_layout
+            engine.legacy_float_spacing = legacy_float_spacing
             engine.convert()
             names = set(engine.pkg.trees) | set(engine.pkg.parts)
             return {name: _part_bytes(engine.pkg, name) for name in names}
@@ -5287,7 +5288,7 @@ def run_aligned(**kwargs):
 
 def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, relmaps, records,
                  package_issues, allow_partial, parse, story_parts=None, skip_format=None, apply_picture_edits=False,
-                 legacy_form_pagination=False, legacy_layout=False):
+                 legacy_form_pagination=False, legacy_layout=False, legacy_float_spacing=False):
     if __package__:
         from .hwpx_xml import Source
     else:
@@ -5495,6 +5496,8 @@ def _run_aligned(*, raw_template, baseline_data, main_bytes, expected_parts, rel
             options["legacy_form_pagination"] = True
         if legacy_layout:
             options["legacy_layout"] = True
+        if legacy_float_spacing:
+            options["legacy_float_spacing"] = True
         out_parts = reconvert_package(data, **options)
         output_view = document_view(normalize(parse(out_parts[MAIN])))
         if marks.get('sections'):

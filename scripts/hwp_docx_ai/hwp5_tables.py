@@ -1,4 +1,4 @@
-"""Emit a fixed Word grid directly from the HWP cell addresses and spans."""
+﻿"""Emit a fixed Word grid directly from the HWP cell addresses and spans."""
 import itertools
 
 if __package__:
@@ -63,6 +63,55 @@ def protect_cell_ascent(engine,p,node):
         span=win_span(engine.fmt.font(engine.info.chars[cs],0))
         minimum=round(240*1.09*(32/41.5)/span)
         spacing.set(q("w:line"),str(max(minimum,int(spacing.get(q("w:line"))))))
+
+
+def floating_position(engine, parent, node, depth, available):
+    """Project explicit, small top-level HWP object positions into Word tables."""
+    data=node.data
+    if len(data)<36:
+        return None
+    flags=u32(data,4)
+    if flags & 1:
+        return None
+    vrel=(flags>>3)&3
+    hrel=(flags>>8)&3
+    va=(flags>>5)&7
+    ha=(flags>>10)&7
+    wrap=(flags>>21)&7
+    width,height=read("2I",data,16)
+    y,x=read("2i",data,8)
+    # A zero control word is ambiguous; do not invent a floating anchor.
+    if not flags:
+        if x or y:
+            engine.issue("warning","floating_table_unsupported",node,
+                         "Position offsets exist but control flags are missing")
+        return None
+    # Preserve existing pagination for ordinary top-and-bottom flow tables.
+    if wrap==1 and not x and not y and not va and not ha and vrel==2:
+        return None
+    if (depth or parent is not engine.body or not width or not height or height>=engine.page_text_height or
+            width>available or vrel>2 or hrel>3 or va>4 or ha>4 or wrap>3):
+        engine.issue("warning","floating_table_unsupported",node,
+                     "Table positioning could not safely be represented as a floating Word table")
+        return None
+    left,right,top,bottom=read("4H",data,28)
+    attrs=dict(vertAnchor={0:"page",1:"margin",2:"text"}[vrel],
+               horzAnchor={0:"page",1:"margin",2:"text",3:"text"}[hrel],
+               leftFromText=round(left/5),rightFromText=round(right/5),
+               topFromText=round(top/5),bottomFromText=round(bottom/5))
+    if ha:
+        attrs["tblpXSpec"]={1:"center",2:"right",3:"inside",4:"outside"}[ha]
+        if x: engine.issue("warning","floating_table_alignment_offset",node,"Horizontal alignment and offset cannot both be represented")
+    else: attrs["tblpX"]=round(x/5)
+    if va:
+        attrs["tblpYSpec"]={1:"center",2:"bottom",3:"inside",4:"outside"}[va]
+        if y: engine.issue("warning","floating_table_alignment_offset",node,"Vertical alignment and offset cannot both be represented")
+    else: attrs["tblpY"]=round(y/5)
+    engine.issue("warning","floating_table_wrap_approximation",node,
+                 f"HWP wrap mode {wrap} is approximated by Word floating-table text wrapping")
+    if hrel==3:
+        engine.issue("warning","floating_table_anchor_approximation",node,"Paragraph horizontal anchor is approximated by the text anchor")
+    return attrs
 
 
 def table(engine, parent, node, part, available, depth, host_align=0, inline_indent=0):
@@ -132,8 +181,13 @@ def table(engine, parent, node, part, available, depth, host_align=0, inline_ind
     scale=min(1,available/max(1,widest))
     # Round cumulative boundaries once. Merged widths and tblGrid then agree in twips.
     boundaries=[round(x*scale/5) for x in itertools.accumulate(widths,initial=0)]
-    add(pr,"w:tblW",type="dxa",w=boundaries[-1])
     flags=u32(node.data,4)
+    position=floating_position(engine,parent,node,depth,available)
+    if position is not None:
+        add(pr,"w:tblpPr",**position)
+        overlap=bool(flags & (1<<14)) and not (flags & (1<<13) and (flags>>3)&3==2)
+        add(pr,"w:tblOverlap",val="overlap" if overlap else "never")
+    add(pr,"w:tblW",type="dxa",w=boundaries[-1])
     align=(flags>>10)&7 if not flags&1 else {3:1,2:2}.get(host_align,0)
     if not depth and widest>=available:
         # In Word's legacy table layout a left/right aligned grid hangs by
@@ -145,7 +199,7 @@ def table(engine, parent, node, part, available, depth, host_align=0, inline_ind
     x=inline_indent if flags&1 else read("i",node.data,12)[0]
     if not depth and inline_indent and flags&1 and align==0:
         x+=u16(node.data,28)  # Space outside the inline control on its left.
-    if x and align==0:
+    if position is None and x and align==0:
         indent=min(max(0,round(x/5)),max(0,round(available/5)-round(widest*scale/5)))
         if indent:add(pr,"w:tblInd",w=indent,type="dxa")
     set_borders(pr,engine.fmt.bf(bf),"tblBorders")
@@ -207,7 +261,7 @@ def table(engine, parent, node, part, available, depth, host_align=0, inline_ind
             return len(segs)<=4 and occupied<=min(7200,.35*c["h"])
         ceiling=engine.page_text_height if (not flags&1 and u32(node.data,20)<=engine.page_text_height) or all(fill_in_box(c) for c in starts_in_row.values() if c["rs"]==1) else 14400
         height=max((c["h"] for c in starts_in_row.values() if c["rs"]==1 and c["h"]<=ceiling),default=0)
-        if depth==0 and not flags&1 and height>.72*engine.page_text_height and any(c["content"] for c in starts_in_row.values()):
+        if position is None and depth==0 and not flags&1 and height>.72*engine.page_text_height and any(c["content"] for c in starts_in_row.values()):
             # Word lays this source-positioned frame in the text flow, including its title and border rows.
             height=round(.72*engine.page_text_height)
             if tbl not in engine.flow_frames:engine.flow_frames.append(tbl)

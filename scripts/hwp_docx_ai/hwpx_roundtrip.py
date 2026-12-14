@@ -1282,6 +1282,7 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
             has_sums = False
             legacy_underline_color = legacy_form_position = False
             legacy_layout = layout_changed = False
+            legacy_float_spacing = float_spacing_changed = False
             legacy_form_pagination = pagination_changed = False
             legacy_split_links = grouped_hyperlinks = False
             legacy_inline_rotation = inline_rotation_changed = False
@@ -1293,6 +1294,7 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                            legacy_page_origin=False, legacy_labels=False, fallback_line_metrics=False):
                 nonlocal has_sums, pagination_changed, grouped_hyperlinks, inline_rotation_changed, layout_changed
                 nonlocal used_measured_line_metrics, inline_cell_padding_changed, merged_spacing_changed
+                nonlocal float_spacing_changed
                 with ZipFile(io.BytesIO(raw_template)) as original:
                     budget.zip_directory(original)
                     budget.xml_parts(original)
@@ -1311,9 +1313,11 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                                   legacy_inline_cell_padding=legacy_inline_cell_padding,
                                   fallback_line_metrics=fallback_line_metrics)
                     engine.legacy_layout = legacy_layout
+                    engine.legacy_float_spacing = legacy_float_spacing
                     engine.legacy_merged_spacing = legacy_merged_spacing
                     engine.convert()
                     layout_changed = engine.layout_changed
+                    float_spacing_changed = getattr(engine, 'float_spacing_changed', False)
                     merged_spacing_changed |= getattr(engine, 'merged_spacing_changed', False)
                     if not fallback_line_metrics:
                         used_measured_line_metrics = engine.styles.used_measured_line_metrics
@@ -1352,10 +1356,18 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                 # The table layout policy is independent of older projection
                 # flags. Try both for each historical export, never carrying
                 # a failed fallback into the next candidate.
-                nonlocal legacy_layout
+                nonlocal legacy_layout, legacy_float_spacing
                 legacy_layout = False
+                legacy_float_spacing = False
                 current = project(**options)
-                if layout_changed and not same_projection(current[0]):
+                current_layout_changed = layout_changed
+                if float_spacing_changed and not same_projection(current[0]):
+                    legacy_float_spacing = True
+                    intermediate = project(**options)
+                    if same_projection(intermediate[0]):
+                        return intermediate
+                    legacy_float_spacing = False
+                if current_layout_changed and not same_projection(current[0]):
                     legacy_layout = True
                     previous = project(**options)
                     if same_projection(previous[0]):
@@ -1577,7 +1589,8 @@ def _roundtrip(edited_docx, template_hwpx, output_path, *, verify, allow_partial
                 stories['__docx__']=parts   # stage D/E: pictures, numbering and styles of the edited DOCX
                 return _aligned(raw_template,baseline_data,main_bytes,expected_parts,relmaps,
                                 manifest['anchors'],package_issues,allow_partial,stories,apply_picture_edits,
-                                legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout)
+                                legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout,
+                                legacy_float_spacing=legacy_float_spacing)
             except Exception as exc:
                 return _aligned_failure(exc)
         def aligned_outcome(aligned,legacy_issues):
@@ -1866,7 +1879,8 @@ def _format_edits(baseline_norm, current_norm, names, expected_parts, parts):
 
 
 def _aligned(raw_template, baseline_data, main_bytes, expected_parts, relmaps, records, package_issues,
-             allow_partial, story_parts=None, apply_picture_edits=False, *, legacy_form_pagination=False, legacy_layout=False):
+             allow_partial, story_parts=None, apply_picture_edits=False, *, legacy_form_pagination=False, legacy_layout=False,
+             legacy_float_spacing=False):
     if __package__:
         from .hwpx_align import run_aligned, AlignmentUnavailable
     else:
@@ -1876,7 +1890,8 @@ def _aligned(raw_template, baseline_data, main_bytes, expected_parts, relmaps, r
                            expected_parts=expected_parts, relmaps=relmaps, records=records,
                            package_issues=package_issues, allow_partial=allow_partial, parse=_parse,
                            story_parts=story_parts, apply_picture_edits=apply_picture_edits,
-                           legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout)
+                           legacy_form_pagination=legacy_form_pagination, legacy_layout=legacy_layout,
+                           legacy_float_spacing=legacy_float_spacing)
     except AlignmentUnavailable as exc:
         if exc.reason and exc.items:
             # Content the alignment path cannot read: refuse in both modes rather

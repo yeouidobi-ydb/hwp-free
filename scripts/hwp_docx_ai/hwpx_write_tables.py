@@ -263,6 +263,73 @@ def table_position(table):
     return align, offset
 
 
+def floating_table_position(table, pool):
+    """Translate Word floating table positioning from twips to HWP units."""
+    pr = table.get("tblPr")
+    source = child(pr, "tblpPr")
+    if source is None:
+        return None
+    # Word treats an empty positioning element and this zero-position
+    # combination as inline. Explicit alignment specifications remain active.
+    if not source.attrib:
+        return None
+    x_value, y_value = val(source, "tblpX"), val(source, "tblpY")
+    if (x_value is not None and y_value is not None and
+            x_value.strip() in ("0", "+0", "-0") and y_value.strip() in ("0", "+0", "-0") and
+            val(source, "horzAnchor", "text") == "text" and
+            val(source, "vertAnchor", "margin") != "text" and
+            val(source, "tblpXSpec") is None and val(source, "tblpYSpec") is None):
+        return None
+    def warn(feature, detail):
+        _diagnose(pool, {"kind": "degraded_word_feature", "feature": feature,
+                         "part": table.get("part"), "detail": detail})
+    def anchor(name, mapping, default):
+        value = val(source, name, default)
+        if value not in mapping:
+            warn("floating_table_anchor", "%s=%s is approximated as %s" % (name, value, default))
+        return mapping.get(value, mapping[default])
+    def coordinate(name):
+        value = val(source, name)
+        if value is None:
+            return 0
+        try:
+            result = int(value) * 5
+            # Keep converted values within the signed 32-bit HWPUNIT range.
+            if not -(2 ** 31) <= result <= 2 ** 31 - 1:
+                raise ValueError("position outside HWPUNIT range")
+            return result
+        except (ValueError, OverflowError):
+            warn("floating_table_position", "%s has an invalid or out-of-range value; using zero" % name)
+            return 0
+    def alignment(spec, offset, mapping, default):
+        value = val(source, spec)
+        if value is None:
+            return default, coordinate(offset)
+        if value not in mapping:
+            warn("floating_table_alignment", "%s=%s is approximated" % (spec, value))
+            return default, 0
+        # OOXML gives a relative alignment precedence over the absolute offset.
+        return mapping[value], 0
+    ha, x = alignment("tblpXSpec", "tblpX", {"left":"LEFT", "center":"CENTER", "right":"RIGHT"}, "LEFT")
+    va, y = alignment("tblpYSpec", "tblpY", {"top":"TOP", "center":"CENTER", "bottom":"BOTTOM"}, "TOP")
+    margins = {}
+    for side, name in (("left", "leftFromText"), ("right", "rightFromText"),
+                       ("top", "topFromText"), ("bottom", "bottomFromText")):
+        value = coordinate(name)
+        if value < 0:
+            warn("floating_table_distance", "%s is negative; using zero" % name)
+        margins[side] = max(0, value)
+    overlap = val(child(pr, "tblOverlap"), default="overlap")
+    if overlap not in ("overlap", "never"):
+        warn("floating_table_overlap", "tblOverlap=%s is approximated as overlap" % overlap)
+    pos = dict(treatAsChar=0, affectLSpacing=0, flowWithText=1,
+               allowOverlap=int(overlap != "never"), holdAnchorAndSO=0,
+               vertRelTo=anchor("vertAnchor", {"text":"PARA", "margin":"PAGE", "page":"PAPER"}, "margin"),
+               horzRelTo=anchor("horzAnchor", {"text":"COLUMN", "margin":"PAGE", "page":"PAPER"}, "text"),
+               vertAlign=va, horzAlign=ha, vertOffset=y, horzOffset=x)
+    return pos, margins
+
+
 def table_cell_spacing(table):
     spacing = child(table.get("tblPr"), "tblCellSpacing")
     if spacing is None or val(spacing, "type", "dxa") != "dxa":
@@ -299,14 +366,16 @@ def write_table(run_element, table, pool, write_blocks, host=None):
     table_border=pool.border_id(child(pr,"tblBorders"),child(pr,"shd"))
     repeat = any(child(row.get("trPr"),"tblHeader") is not None and val(child(row.get("trPr"),"tblHeader"),default="1") not in ("0","false","off") for row in rows)
     horz_align, horz_offset = table_position(table)
-    if host is not None:
+    floating = floating_table_position(table, pool)
+    if host is not None and floating is None:
         host_pr = host_paragraph_properties(table)
         if host_pr is not None:
             host.set("paraPrIDRef", str(pool.para_id(host_pr)))
-    tbl=sub(run_element,"tbl",id=0,zOrder=0,numberingType="TABLE",textWrap="TOP_AND_BOTTOM",textFlow="BOTH_SIDES",lock=0,dropcapstyle="None",pageBreak=table_page_break(table, pool),repeatHeader=int(repeat),rowCnt=len(rows),colCnt=len(widths),cellSpacing=table_cell_spacing(table),borderFillIDRef=table_border,noAdjust=0)
+    tbl=sub(run_element,"tbl",id=0,zOrder=0,numberingType="TABLE",textWrap="SQUARE" if floating else "TOP_AND_BOTTOM",textFlow="BOTH_SIDES",lock=0,dropcapstyle="None",pageBreak=table_page_break(table, pool),repeatHeader=int(repeat),rowCnt=len(rows),colCnt=len(widths),cellSpacing=table_cell_spacing(table),borderFillIDRef=table_border,noAdjust=0)
     sub(tbl,"sz",width=sum(widths)*5,widthRelTo="ABSOLUTE",height=sum(heights),heightRelTo="ABSOLUTE",protect=0)
-    sub(tbl,"pos",treatAsChar=1,affectLSpacing=0,flowWithText=1,allowOverlap=0,holdAnchorAndSO=0,vertRelTo="PARA",horzRelTo="COLUMN",vertAlign="TOP",horzAlign=horz_align,vertOffset=0,horzOffset=horz_offset)
-    sub(tbl,"outMargin",left=0,right=0,top=0,bottom=0)
+    pos, margins = floating if floating else (dict(treatAsChar=1,affectLSpacing=0,flowWithText=1,allowOverlap=0,holdAnchorAndSO=0,vertRelTo="PARA",horzRelTo="COLUMN",vertAlign="TOP",horzAlign=horz_align,vertOffset=0,horzOffset=horz_offset), dict(left=0,right=0,top=0,bottom=0))
+    sub(tbl,"pos",**pos)
+    sub(tbl,"outMargin",**margins)
     table_margin=_margin(pr,"tblCellMar")
     sub(tbl,"inMargin",**table_margin)
     for ri,row in enumerate(rows):

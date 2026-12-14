@@ -266,15 +266,32 @@ class Styles:
                     attr(head,"textOffsetType","PERCENT")=="PERCENT",first(char,"bold") is not None)
         list_geometry(props,left,indent,gap,attr(head,"autoIndent","1")=="1")
 
-    def calibrate(self,props,key,char_key):
+    def calibrate(self,props,key,char_key,char_keys=(),style_key=None):
         spacing=first(props,"spacing")
         char=self.maps["charPr"].get(char_key)
+        src=self.maps["paraPr"].get(key)
+        ls=first(src,"lineSpacing")
+        if (spacing is not None and attr(ls,"type")=="BETWEEN_LINES"
+                and not (getattr(self.e,"legacy_layout",False) or getattr(self.e,"legacy_float_spacing",False))):
+            # Word has no gap-between-lines rule. Approximate it with a
+            # minimum line height based on the largest visible run; empty
+            # paragraphs use their run or paragraph style character size.
+            refs=list(char_keys)
+            if not refs:
+                style_char=attr(self.maps["style"].get(style_key),"charPrIDRef")
+                refs=[char_key if char_key in self.maps["charPr"] else style_char]
+            sizes=[num(self.maps["charPr"].get(ref),"height",1000)
+                   for ref in refs if ref in self.maps["charPr"]]
+            height=max(sizes,default=1000)
+            spacing.set(q("w:line"),str(max(1,twips(num(ls,"value")+height))))
+            self.e.layout_changed=True
+            self.e.float_spacing_changed=True
+            self.e.notice("between_lines_approximation", "BETWEEN_LINES is approximated by a minimum line height based on the largest text size.", "warning")
         if spacing is not None and spacing.get(q("w:lineRule"))=="auto" and char is not None:
             face=self.face(first(char,"fontRef"),"hangul")
             span=1.0 if self.fallback_line_metrics else win_span(face)
             self.used_measured_line_metrics |= span != 1.0
             spacing.set(q("w:line"),str(max(1,round(int(spacing.get(q("w:line")))/span*32/41.5))))
-        src=self.maps["paraPr"].get(key)
         h=first(src,"heading")
         kind=attr(h,"type")
         if kind not in ("BULLET","NUMBER","OUTLINE"):return
