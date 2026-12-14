@@ -77,13 +77,21 @@ def is_table_clearance(p, preceding, following):
     props, run = p
     spacing = props.find(q("w:spacing"))
     line = val(spacing, "line", "")
-    return (props.tag == q("w:pPr") and [c.tag for c in props] == [q("w:keepNext"), q("w:spacing"), q("w:rPr")]
+    margins = (val(spacing, "before", ""), val(spacing, "after", ""))
+    expected = [q("w:keepNext"), q("w:spacing"), q("w:rPr")]
+    if margins != ("0", "0"):
+        # Only margin-bearing synthetic spacers explicitly disable the grid.
+        if (val(props.find(q("w:snapToGrid"))) != "0"
+                or not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", m) for m in margins)):
+            return False
+        expected.insert(1, q("w:snapToGrid"))
+    return (props.tag == q("w:pPr") and [c.tag for c in props] == expected
             and run.tag == q("w:r") and len(run) == 1
             and run[0].tag == q("w:br") and val(run[0], "type") == "textWrapping"
             and val(run[0], "clear") == "all" and val(props[0]) in (None, "1")
-            and val(spacing, "lineRule") == "exact" and val(spacing, "before") == val(spacing, "after") == "0"
+            and val(spacing, "lineRule") == "exact"
             and re.fullmatch(r"[1-9][0-9]{0,4}", line) is not None and int(line) <= 31680
-            and len(props[2]) == 1 and val(props[2].find(q("w:sz"))) == "2"
+            and len(props[-1]) == 1 and val(props[-1].find(q("w:sz"))) == "2"
             and follows_floating_table(preceding))
 
 

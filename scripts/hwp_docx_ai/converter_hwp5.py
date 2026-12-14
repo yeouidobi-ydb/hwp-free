@@ -875,6 +875,8 @@ class Engine:
         previous_host_float=False
         block_bottom=title_bottom=float_bottom=0
         keep_spacer=False
+        margins_pending=body and not shape_def.get("heading")
+        shared_drawing_host=None
         for token_index,(typ,val,cs) in enumerate(items):
             if typ=="text":
                 target=link if link is not None else current()
@@ -935,15 +937,26 @@ class Engine:
                                     and 0<height<hw.u32(next_table.data,20)<self.page_text_height*.75
                                     and height<=self.page_text_height*.06
                                     and any(c.tag==0x4d and hw.u16(c.data,4)==1 for c in val.children))
-                    if body and (gap or follows_float or p is None and (page_break_pending or len(parent) and parent[-1].tag==q("w:tbl"))):
+                    # With no text paragraph, the first flow table (or its
+                    # inline heading) owns both host margins. PARA_SHAPE uses
+                    # doubled HWP units, just as in Format.ppr.
+                    before=after=0
+                    if margins_pending and (flow or inline and next_table is not None and hw.flow_offset(next_table) is not None):
+                        margins_pending=False
+                        if first and all(k in ("ctrl","unanchored") and c.id in ("tbl ","secd","cold","head","foot") for k,c,_ in items):
+                            before,after=(max(0,round(m/10)) for m in shape_def.get("margins",(0,)*5)[3:])
+                    has_margins=bool(before or after)
+                    if body and (has_margins or gap or follows_float or p is None and (page_break_pending or len(parent) and parent[-1].tag==q("w:tbl"))):
                         spacer=add(parent,"w:p")
                         pp=add(spacer,"w:pPr")
-                        if keep_spacer or gap or follows_float:
+                        if has_margins or keep_spacer or gap or follows_float:
                             add(pp,"w:keepNext")
                         if page_break_pending:
                             add(pp,"w:pageBreakBefore")
-                        line=min(31680,max(1,round(gap/5))) if gap else (1 if page_break_pending or previous_host_float or keep_spacer else 20)
-                        add(pp,"w:spacing",before=0,after=0,line=line,lineRule="exact")
+                        if has_margins:
+                            add(pp,"w:snapToGrid",val=0)
+                        line=min(31680,max(1,round(gap/5))) if gap else (1 if has_margins or page_break_pending or previous_host_float or keep_spacer else 20)
+                        add(pp,"w:spacing",before=before,after=after,line=line,lineRule="exact")
                         page_break_pending=False
                         add(add(pp,"w:rPr"),"w:sz",val=2)
                         if follows_float:
@@ -1028,8 +1041,27 @@ class Engine:
                     groups=list_groups(val)
                     block_text=(not hw.u32(val.data,4)&1 and p is not None and
                                 (groups or any(child.tag==0x42 for child in val.walk())))
-                    if block_text:
+                    if block_text and shared_drawing_host is None:
+                        # Paragraphs inside a drawing belong to its textbox.
+                        # Only a separate caption list needs its own body flow.
+                        shared_drawing_host=body and all(
+                            k=="ctrl" and obj.id=="gso " and not hw.u32(obj.data,4)&1
+                            and not list_groups(obj) for k,obj,_ in items)
+                    if block_text and not shared_drawing_host:
                         dest=add(parent,"w:p")
+                        # A split host inherits the line and paragraph mark,
+                        # but numbering and page breaks belong to the first part.
+                        if body:
+                            pp=deepcopy(p.find(q("w:pPr")))
+                            for key in ("numPr","sectPr"):
+                                prop=pp.find(q("w:"+key))
+                                if prop is not None:pp.remove(prop)
+                            set_prop(pp,"pageBreakBefore",val=0)
+                            spacing=pp.find(q("w:spacing"))
+                            if spacing is not None:
+                                spacing.set(q("w:before"),"0")
+                                spacing.set(q("w:after"),"0")
+                            dest.append(pp)
                         p=link=None
                         emitted_block=True
                     else:dest=current()
