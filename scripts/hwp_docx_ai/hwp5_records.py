@@ -436,10 +436,33 @@ def solve_widths(cells, count):
     edges = np.rint(np.cumsum(np.r_[0.,widths])).astype(int)
     residual = max((abs(int(edges[z]-edges[a])-w) for a,z,w in constraints),default=0)
     return np.diff(edges).tolist(), residual
-def layout_tokens(node, numbered):
+def flow_offset(control):
+    """Top-and-bottom table offset in the paragraph's own coordinates."""
+    if len(control.data) >= 24:
+        flags = u32(control.data, 4)
+        if not flags & 1 and (flags >> 21) & 7 == 1 and (flags >> 3) & 3 == 2 and not (flags >> 5) & 7:
+            y, x = read("2i", control.data, 8)
+            hrel, align = (flags >> 8) & 3, (flags >> 10) & 7
+            # A flow table cannot retain a paper/page origin, mirrored
+            # alignment or negative indent. Keep ordinary zero-offset flow.
+            if not (x or y or align) or (hrel >= 2 and align <= 2 and x >= 0):
+                return y
+    return None
+
+
+def layout_tokens(node, numbered, *, body=False):
     """A floating object belongs to its completed host, up to the next inline block or section."""
     tokens=list(paragraph_tokens(node))
     if not numbered and not any(k=="text" and v.strip() for k,v,_ in tokens):
+        # A paragraph-relative box may be stored before its inline heading.
+        # Only compare offsets in the same coordinate space, never crossing
+        # text, fields, other objects, unanchored controls or story boundaries.
+        if body and len(tokens)>1 and all(
+                k=="ctrl" and v.id=="tbl " and len(v.data)>=24 and (u32(v.data,4)&1 or flow_offset(v) is not None)
+                for k,v,_ in tokens):
+            inline_height=sum(u32(v.data,20) for _,v,_ in tokens if u32(v.data,4)&1)
+            if all(u32(v.data,4)&1 or flow_offset(v)>=inline_height for _,v,_ in tokens):
+                tokens.sort(key=lambda token: max(0,flow_offset(token[1]) or 0))
         yield from tokens
         return
     pending=[]

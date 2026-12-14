@@ -7,6 +7,7 @@ import posixpath
 import re
 
 from . import hwp5_records as hw
+from .docx_source import is_table_clearance
 from .pua_map import PUA, hwp5_pua_font, translate_control, translate_pua
 from .hwp5_ole import extract_preview, image_stream
 from .hwp5_ooxml import NUMFORMAT
@@ -215,7 +216,7 @@ def verify_source(source, docx, counts, grid):
                         inventory["list_paragraphs"] += 1
                 paragraph = source_paragraphs[story][-1]
                 pending = bool(heading)
-                for kind, value, shape in hw.layout_tokens(node,para_id < len(file.info.paras) and file.info.paras[para_id]["heading"]):
+                for kind, value, shape in hw.layout_tokens(node,heading,body=story=="body" and not depth):
                     # A restart before the first text applies here, one after
                     # the text applies to the next list. Page resets are separate.
                     if pending and kind in ("text", "tab", "break"):
@@ -297,7 +298,10 @@ def verify_source(source, docx, counts, grid):
                 elif element.tag == q("w:tab") and element.getparent().tag == q("w:r"):
                     output[story].append("\t")
                 elif element.tag == q("w:br") and element.get(q("w:type")) in (None, "textWrapping"):
-                    output[story].append("\n")
+                    p = element.getparent().getparent()
+                    if (story != "body" or p is None or p.getparent() is None or p.getparent().tag != q("w:body")
+                            or not is_table_clearance(p, p.itersiblings(preceding=True), p.getnext())):
+                        output[story].append("\n")
                 elif element.tag in (q("a:blip"), q("v:imagedata")):
                     target = targets[element.get(q("r:embed")) or element.get(q("r:id"))]
                     relationships[target] += 1

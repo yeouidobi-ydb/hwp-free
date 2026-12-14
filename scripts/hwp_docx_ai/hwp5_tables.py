@@ -2,13 +2,13 @@
 import itertools
 
 if __package__:
-    from .hwp5_records import bstr,read,u16,u32,solve_widths,paragraph_tokens
+    from .hwp5_records import bstr,read,u16,u32,solve_widths,paragraph_tokens,flow_offset
     from .hwpx_xml import align_table_border, separate_table, single_page_form
     from .hwp5_ooxml import add,q,set_borders,settle_numeric_cell,win_span
     from .hwp5_shapes import cell_background
     from .table_pagination import form_banner_rows,keep_row_with_next,short_vmerge_rows
 else:
-    from hwp5_records import bstr,read,u16,u32,solve_widths,paragraph_tokens
+    from hwp5_records import bstr,read,u16,u32,solve_widths,paragraph_tokens,flow_offset
     from hwpx_xml import align_table_border, separate_table, single_page_form
     from hwp5_ooxml import add,q,set_borders,settle_numeric_cell,win_span
     from hwp5_shapes import cell_background
@@ -65,7 +65,7 @@ def protect_cell_ascent(engine,p,node):
         spacing.set(q("w:line"),str(max(minimum,int(spacing.get(q("w:line"))))))
 
 
-def floating_position(engine, parent, node, depth, available):
+def floating_position(engine, parent, node, depth, available, paired=False, title_bottom=0):
     """Project explicit, small top-level HWP object positions into Word tables."""
     data=node.data
     if len(data)<36:
@@ -86,14 +86,23 @@ def floating_position(engine, parent, node, depth, available):
             engine.issue("warning","floating_table_unsupported",node,
                          "Position offsets exist but control flags are missing")
         return None
-    # Preserve existing pagination for ordinary top-and-bottom flow tables.
-    if wrap==1 and not x and not y and not va and not ha and vrel==2:
+    # Word floats wrap at their sides. Reserve the whole line for top-and-
+    # bottom objects except for confirmed, horizontally separated peers.
+    if not paired and flow_offset(node) is not None:
+        if y:
+            engine.issue("warning","top_bottom_table_flow",node,
+                         "Top-and-bottom table placed in document flow; only positive paragraph offsets can add space")
         return None
     if (depth or parent is not engine.body or not width or not height or height>=engine.page_text_height or
             width>available or vrel>2 or hrel>3 or va>4 or ha>4 or wrap>3):
         engine.issue("warning","floating_table_unsupported",node,
                      "Table positioning could not safely be represented as a floating Word table")
         return None
+    if title_bottom and vrel==2 and not va:
+        if y<title_bottom:
+            engine.issue("warning","floating_table_below_title",node,
+                         "Floating table moved below its same-paragraph heading to avoid overlap")
+        y=max(0,y-title_bottom)
     left,right,top,bottom=read("4H",data,28)
     attrs=dict(vertAnchor={0:"page",1:"margin",2:"text"}[vrel],
                horzAnchor={0:"page",1:"margin",2:"text",3:"text"}[hrel],
@@ -114,7 +123,8 @@ def floating_position(engine, parent, node, depth, available):
     return attrs
 
 
-def table(engine, parent, node, part, available, depth, host_align=0, inline_indent=0):
+def table(engine, parent, node, part, available, depth, host_align=0, inline_indent=0, *,
+          paired=False, title_bottom=0, keep_title=False):
     source=next((c for c in node.children if c.tag==0x4d),None)
     if source is None:
         engine.issue("error","missing_table_record",node,"Table control has no TABLE record")
@@ -182,7 +192,7 @@ def table(engine, parent, node, part, available, depth, host_align=0, inline_ind
     # Round cumulative boundaries once. Merged widths and tblGrid then agree in twips.
     boundaries=[round(x*scale/5) for x in itertools.accumulate(widths,initial=0)]
     flags=u32(node.data,4)
-    position=floating_position(engine,parent,node,depth,available)
+    position=floating_position(engine,parent,node,depth,available,paired,title_bottom)
     if position is not None:
         add(pr,"w:tblpPr",**position)
         overlap=bool(flags & (1<<14)) and not (flags & (1<<13) and (flags>>3)&3==2)
@@ -381,6 +391,8 @@ def table(engine, parent, node, part, available, depth, host_align=0, inline_ind
                 and all(tc.find(".//"+q("w:drawing")) is not None
                         and not "".join(tc.itertext(q("w:t"))).strip() for tc in photos.findall(q("w:tc")))):
             keep_row_with_next(photos)
+    if keep_title and rows==1:
+        keep_row_with_next(tbl.find(q("w:tr")))
     separate_table(tbl)
     ratio=u32(node.data,20)/max(1,engine.page_text_height)
     if depth==0 and parent is engine.body and .76<=ratio<=1.08 and single_page_form(tbl,ratio):

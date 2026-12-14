@@ -20,6 +20,7 @@ else:
     from resource_guard import guarded_conversion, reject_hwpml, checkpoint
 
 if __package__:
+    from .docx_source import follows_floating_table
     from .pua_map import PUA, translate_control
     from .hwpx_xml import unique_style_names,fit_form_height,hard_stop_after
     from .hyperlinks import command_target,external_uri
@@ -30,6 +31,7 @@ if __package__:
     from .hwp5_shapes import shape
     from .hwp5_tables import first_row_height,list_groups,name_field,table
 else:
+    from docx_source import follows_floating_table
     from pua_map import PUA, translate_control
     from hwpx_xml import unique_style_names,fit_form_height,hard_stop_after
     from hyperlinks import command_target,external_uri
@@ -74,6 +76,27 @@ def set_prop(parent,name,**attrs):
 def sort_props(parent,order):
     idx={q("w:"+key):i for i,key in enumerate(order.split())}
     parent[:]=sorted(parent,key=lambda x:idx.get(x.tag,99))
+
+
+def adjacent_table(items, index):
+    if 0<=index<len(items):
+        kind,ctrl,_=items[index]
+        if kind=="ctrl" and ctrl.id=="tbl " and len(ctrl.data)>=24:
+            return ctrl
+    return None
+
+
+def side_by_side(a,b):
+    """Preserve an explicit peer at the same vertical position on a separate column."""
+    if a is None or b is None:
+        return False
+    fa,fb=(hw.u32(ctrl.data,4) for ctrl in (a,b))
+    if any(flags&1 or (flags>>3)&3!=2 or (flags>>5)&7 or (flags>>10)&7 or (flags>>8)&3!=2
+           for flags in (fa,fb)):
+        return False
+    ay,ax,aw=hw.read("iiI",a.data,8)
+    by,bx,bw=hw.read("iiI",b.data,8)
+    return ay==by and aw and bw and (ax+aw<=bx or bx+bw<=ax)
 
 
 def page_controls(paragraph):
@@ -675,7 +698,7 @@ class Engine:
         style=node.data[10]
         divide=node.data[11]
         cs0=next((hw.u32(c.data,4) for c in node.children if c.tag==0x44 and len(c.data)>=8),0)
-        items=list(hw.layout_tokens(node,idx<len(self.info.paras) and self.info.paras[idx]["heading"]))
+        items=list(hw.layout_tokens(node,idx<len(self.info.paras) and self.info.paras[idx]["heading"],body=parent is self.body))
         if __package__:
             from .source_fonts import weight
         else:
@@ -850,6 +873,8 @@ class Engine:
             return p
         leading_list_text=bool(shape_def.get("heading"))
         previous_host_float=False
+        block_bottom=title_bottom=float_bottom=0
+        keep_spacer=False
         for token_index,(typ,val,cs) in enumerate(items):
             if typ=="text":
                 target=link if link is not None else current()
@@ -887,14 +912,44 @@ class Engine:
                 if cid=="tbl ":
                     if first and shape_def.get("heading"):
                         current()
-                    if p is None and body and (page_break_pending or len(parent) and parent[-1].tag==q("w:tbl")):
+                    previous_table=adjacent_table(items,token_index-1)
+                    next_table=adjacent_table(items,token_index+1)
+                    if previous_table is None:
+                        block_bottom=title_bottom=float_bottom=0
+                        keep_spacer=False
+                    y=hw.flow_offset(val) if body else None
+                    paired=y is not None and (side_by_side(val,previous_table) or side_by_side(val,next_table))
+                    height=hw.u32(val.data,20)
+                    inline=bool(hw.u32(val.data,4)&1)
+                    flow=y is not None and not paired
+                    follows_float=flow and not page_break_pending and follows_floating_table(parent.iterchildren(reversed=True))
+                    if follows_float:
+                        # The clear-all break already consumes the deepest peer
+                        # from this host, so only reserve the remaining gap.
+                        block_bottom=max(block_bottom,float_bottom)
+                    gap=max(0,y-block_bottom) if flow and y+height<=self.page_text_height else 0
+                    # A one-row heading must travel with its following box, not
+                    # a chain of unrelated controls or full-page tables.
+                    keep_title=bool(body and (flow or inline) and next_table is not None
+                                    and not hw.u32(next_table.data,4)&1
+                                    and 0<height<hw.u32(next_table.data,20)<self.page_text_height*.75
+                                    and height<=self.page_text_height*.06
+                                    and any(c.tag==0x4d and hw.u16(c.data,4)==1 for c in val.children))
+                    if body and (gap or follows_float or p is None and (page_break_pending or len(parent) and parent[-1].tag==q("w:tbl"))):
                         spacer=add(parent,"w:p")
                         pp=add(spacer,"w:pPr")
+                        if keep_spacer or gap or follows_float:
+                            add(pp,"w:keepNext")
                         if page_break_pending:
                             add(pp,"w:pageBreakBefore")
-                        add(pp,"w:spacing",before=0,after=0,line=1 if page_break_pending or previous_host_float else 20,lineRule="exact")
+                        line=min(31680,max(1,round(gap/5))) if gap else (1 if page_break_pending or previous_host_float or keep_spacer else 20)
+                        add(pp,"w:spacing",before=0,after=0,line=line,lineRule="exact")
                         page_break_pending=False
                         add(add(pp,"w:rPr"),"w:sz",val=2)
+                        if follows_float:
+                            # Force the following block below *both* sides of
+                            # the previous float. This is a layout-only break.
+                            add(add(spacer,"w:r"),"w:br",type="textWrapping",clear="all")
                     inline_indent=0
                     if body and hw.u32(val.data,4)&1 and shape_def.get("align",0) in (0,1):
                         left,_,first_line,*_=shape_def.get("margins",(0,)*5)
@@ -904,9 +959,20 @@ class Engine:
                         for k,spaces,ci in reversed(items[:token_index]):
                             if k!="text" or spaces.strip(" ") or ci>=len(self.info.chars):break
                             inline_indent+=len(spaces)*self.info.chars[ci]["size"]/2
-                    table(self,parent,val,part,width,depth,shape_def.get("align",0),inline_indent)
+                    table(self,parent,val,part,width,depth,shape_def.get("align",0),inline_indent,
+                          paired=paired,title_bottom=title_bottom,keep_title=keep_title)
+                    if flow or inline:
+                        block_bottom+=gap+height
+                        title_bottom=block_bottom if keep_title else 0
+                    keep_spacer=keep_title
                     previous_host_float=(len(parent)>0 and parent[-1].tag==q("w:tbl") and
                                          parent[-1].find(q("w:tblPr")+"/"+q("w:tblpPr")) is not None)
+                    if previous_host_float:
+                        pos=parent[-1].find(q("w:tblPr")+"/"+q("w:tblpPr"))
+                        if pos.get(q("w:vertAnchor"))=="text" and pos.get(q("w:tblpY")) is not None:
+                            float_bottom=max(float_bottom,block_bottom+int(pos.get(q("w:tblpY")))*5+height)
+                    else:
+                        float_bottom=0
                     p=link=None
                     emitted_block=True
                 elif cid=="pgnp" and body:

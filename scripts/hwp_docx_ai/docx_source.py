@@ -52,6 +52,41 @@ def val(element, name="val", default=None):
     return element.get(q("w:" + name), default) if element is not None else default
 
 
+def follows_floating_table(preceding):
+    """Look back across empty lines only, newest first, stopping at any boundary."""
+    for block in preceding:
+        if block.tag == q("w:tbl"):
+            return block.find(q("w:tblPr") + "/" + q("w:tblpPr")) is not None
+        if block.tag != q("w:p") or len(block) != 1 or block[0].tag != q("w:pPr"):
+            return False
+        props = block[0]
+        if any(props.find(q("w:" + name)) is not None for name in ("sectPr", "numPr", "framePr")):
+            return False
+        page = props.find(q("w:pageBreakBefore"))
+        if page is not None and val(page) not in ("0", "false", "off"):
+            return False
+    return False
+
+
+def is_table_clearance(p, preceding, following):
+    """Recognize only an otherwise empty HWP-generated float separator."""
+    if (p is None or p.tag != q("w:p") or len(p) != 2
+            or following is None or following.tag != q("w:tbl")
+            or following.find(q("w:tblPr") + "/" + q("w:tblpPr")) is not None):
+        return False
+    props, run = p
+    spacing = props.find(q("w:spacing"))
+    line = val(spacing, "line", "")
+    return (props.tag == q("w:pPr") and [c.tag for c in props] == [q("w:keepNext"), q("w:spacing"), q("w:rPr")]
+            and run.tag == q("w:r") and len(run) == 1
+            and run[0].tag == q("w:br") and val(run[0], "type") == "textWrapping"
+            and val(run[0], "clear") == "all" and val(props[0]) in (None, "1")
+            and val(spacing, "lineRule") == "exact" and val(spacing, "before") == val(spacing, "after") == "0"
+            and re.fullmatch(r"[1-9][0-9]{0,4}", line) is not None and int(line) <= 31680
+            and len(props[2]) == 1 and val(props[2].find(q("w:sz"))) == "2"
+            and follows_floating_table(preceding))
+
+
 def _on(element):
     return val(element, default="1").lower() not in ("0", "false", "off", "no")
 
@@ -1631,10 +1666,14 @@ class _Reader:
             blocks = []
 
         field = []
-        for child in body:
+        for index, child in enumerate(body):
             if child.tag == q("w:sectPr"):
                 finish(child)
                 continue
+            if (child.tag == q("w:p") and index + 1 < len(body)
+                    and is_table_clearance(child, (body[i] for i in range(index - 1, -1, -1)), body[index + 1])):
+                child = deepcopy(child)
+                child.remove(child[1])
             blocks.extend(self.blocks(_container(child), main, field=field))
             if child.tag == q("w:p"):
                 ppr = child.find(q("w:pPr"))
