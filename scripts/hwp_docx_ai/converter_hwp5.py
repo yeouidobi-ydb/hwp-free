@@ -20,7 +20,7 @@ else:
     from resource_guard import guarded_conversion, reject_hwpml, checkpoint
 
 if __package__:
-    from .docx_source import follows_floating_table
+    from .docx_source import follows_floating_table, is_table_clearance
     from .pua_map import PUA, translate_control
     from .hwpx_xml import unique_style_names,fit_form_height,hard_stop_after
     from .hyperlinks import command_target,external_uri
@@ -29,9 +29,9 @@ if __package__:
     from .hwp5_eq_omml import equation
     from .hwp5_ooxml import line_runs,numeric_line,unicode_list_labels,Format,Lists,NUMFORMAT,REL,CTYPE,add,el,field,fit_line,fit_literal_leader,literal,q,list_geometry,advance as marker_advance,text_em,win_span,language
     from .hwp5_shapes import shape
-    from .hwp5_tables import first_row_height,list_groups,name_field,table
+    from .hwp5_tables import first_row_height,keep_row_with_next,list_groups,name_field,table
 else:
-    from docx_source import follows_floating_table
+    from docx_source import follows_floating_table, is_table_clearance
     from pua_map import PUA, translate_control
     from hwpx_xml import unique_style_names,fit_form_height,hard_stop_after
     from hyperlinks import command_target,external_uri
@@ -40,7 +40,7 @@ else:
     from hwp5_eq_omml import equation
     from hwp5_ooxml import line_runs,numeric_line,unicode_list_labels,Format,Lists,NUMFORMAT,REL,CTYPE,add,el,field,fit_line,fit_literal_leader,literal,q,list_geometry,advance as marker_advance,text_em,win_span,language
     from hwp5_shapes import shape
-    from hwp5_tables import first_row_height,list_groups,name_field,table
+    from hwp5_tables import first_row_height,keep_row_with_next,list_groups,name_field,table
 
 
 STATS = """sections paragraphs tables nested_tables logical_cells merged_Regions numbered_paragraphs
@@ -84,6 +84,40 @@ def adjacent_table(items, index):
         if kind=="ctrl" and ctrl.id=="tbl " and len(ctrl.data)>=24:
             return ctrl
     return None
+
+
+def title_before_text(node, following, width, page_height):
+    """Only a short one-cell title followed by text on the same source page."""
+    if following.data[11]&12:
+        return False
+    items=list(hw.paragraph_tokens(node))
+    controls=[v for k,v,_ in items if k in ("ctrl","unanchored")]
+    if len(controls)!=1 or controls[0].id!="tbl " or any(k not in ("ctrl","unanchored") for k,_,_ in items):
+        return False
+    ctrl=controls[0]
+    if len(ctrl.data)<24 or not (hw.u32(ctrl.data,4)&1 or hw.flow_offset(ctrl) is not None):
+        return False
+    source=next((c for c in ctrl.children if c.tag==0x4d),None)
+    if source is None or len(source.data)<8 or hw.read("2H",source.data,4)!=(1,1):
+        return False
+    w,h=hw.read("2I",ctrl.data,16)
+    if not (0<w<=width*.55 and 0<h<=page_height*.06):
+        return False
+    cells=[p for header,paras in list_groups(ctrl) if header.index>source.index for p in paras]
+    if len(cells)!=1:
+        return False
+    pieces=list(hw.paragraph_tokens(cells[0]))
+    if any(k!="text" for k,_,_ in pieces):
+        return False
+    text="".join(v for _,v,_ in pieces).strip()
+    if not text or len(text)>50 or "\n" in text:
+        return False
+    next_items=list(hw.paragraph_tokens(following))
+    if not any(k=="text" and v.strip() for k,v,_ in next_items) or any(k in ("ctrl","unanchored","break") for k,_,_ in next_items):
+        return False
+    a=next((n.data for n in node.children if n.tag==0x45 and len(n.data)>=36),None)
+    b=next((n.data for n in following.children if n.tag==0x45 and len(n.data)>=36),None)
+    return bool(a and b and hw.read("i",b,4)[0]>hw.read("i",a,4)[0])
 
 
 def side_by_side(a,b):
@@ -512,17 +546,39 @@ class Engine:
             groups=[]
             previous_y=None
             previous_box=0
+            previous_cover=False
+            cover_page_height=self.page_text_height
+            cols=self.sec.find(q("w:cols"))
+            column_count=int(cols.get(q("w:num"),"1")) if cols is not None else 1
             for node in nodes:
                 seg=next((n.data for n in node.children if n.tag==0x45 and len(n.data)>=36),None)
                 y=hw.read("i",seg,4)[0] if seg else None
                 last_y=hw.read("i",seg,len(seg)-32)[0] if seg else None
-                if not groups or node.data[11]&4 or (y==0 and previous_y is not None and (previous_y>0 or previous_box>.75*self.page_text_height)):
+                cols_control=next((c for c in node.children if c.tag==0x47 and c.id=="cold" and len(c.data)>=6),None)
+                if cols_control is not None:
+                    column_count=max(1,hw.u16(cols_control.data,4)>>2&255)
+                section_control=next((c for c in node.children if c.tag==0x47 and c.id=="secd"),None)
+                page_def=next((c.data for c in section_control.children if c.tag==0x49 and len(c.data)>=40),None) if section_control is not None else None
+                if page_def:
+                    w,h,_,_,t,b,hd,ft,_,orient=hw.read("10I",page_def)
+                    h=min(w,h) if orient&1 else max(w,h)
+                    cover_page_height=h-t-b-hd-ft
+                source_text=any(k=="text" and v.strip() for k,v,_ in hw.paragraph_tokens(node))
+                rollover=bool(previous_cover and column_count==1 and y==0 and source_text and not node.data[11]&4)
+                if rollover:
+                    cover_starts.add(node.index)
+                if not groups or node.data[11]&4 or rollover or (y==0 and previous_y is not None and (previous_y>0 or previous_box>.75*self.page_text_height)):
                     groups.append([])
                 groups[-1].append(node)
                 if last_y==0 and y and len(seg)>36:
                     groups.append([node])
                 previous_y=last_y
                 previous_box=hw.read("i",seg,len(seg)-28)[0] if seg else 0
+                tables=[c for c in node.children if c.tag==0x47 and c.id=="tbl " and len(c.data)>=24]
+                previous_cover=bool(column_count==1 and seg and len(seg)==36 and y==0 and len(tables)==1
+                                    and hw.u32(tables[0].data,4)&1
+                                    and cover_page_height>0 and .8*cover_page_height<=hw.u32(tables[0].data,20)<=cover_page_height
+                                    and not any(k=="text" and v.strip() for k,v,_ in hw.paragraph_tokens(node)))
             previous_toc=False
             page_header=any(kind=="header" for kind,_ in self.header_refs)
             page_footer=any(kind=="footer" for kind,_ in self.header_refs)
@@ -583,9 +639,17 @@ class Engine:
                 covers.update(p.index for p,empty in zip(group,blank) if empty)
                 first_seg=next((n.data for n in group[0].children if n.tag==0x45 and len(n.data)>=36),None)
                 if first_seg and hw.read("i",first_seg,4)[0]==0:cover_starts.add(group[0].index)
+        if parent is self.body:
+            if __package__:
+                from .hwp5_float_blanks import overlapped_blank_runs
+            else:
+                from hwp5_float_blanks import overlapped_blank_runs
+        overlap_blanks=set()
+        overlap_paras={}
+        overlap_next={}
         pending_caption=None
         candidates=len(self.form_candidates)
-        for node in nodes:
+        for node_index,node in enumerate(nodes):
             if node.index in duplicate_restarts or node.index in page_hides:
                 if len(self.body)>self.section_begin:self.new_section("nextPage")
             seg=next((n.data for n in node.children if n.tag==0x45 and len(n.data)>=36),b"") if parent is self.body else b""
@@ -603,6 +667,39 @@ class Engine:
             count=len(parent)
             self.paragraph(parent,node,part,width,depth,page_start_override=duplicate_restarts.get(node.index),
                            page_hide_override=page_hides.get(node.index))
+            if parent is self.body:
+                # Check both source peers became floating Word tables.
+                floated=[e for e in parent[count:] if e.tag==q("w:tbl") and
+                         e.find(q("w:tblPr")+"/"+q("w:tblpPr")) is not None]
+                if len(floated)==2:
+                    overlap_run=overlapped_blank_runs(nodes,self.info.paras,self.column_width,self.page_text_height,start=node_index)
+                    overlap_blanks.update(overlap_run)
+                    if overlap_run:
+                        overlap_next[nodes[node_index+len(overlap_run)+1].index]=overlap_run
+            if node.index in overlap_blanks and len(parent)==count+1:
+                blank=parent[count]
+                if blank.tag==q("w:p") and len(blank)==1 and blank[0].tag==q("w:pPr"):
+                    overlap_paras[node.index]=blank
+            if node.index in overlap_next:
+                # Compact only after the following block actually emitted the
+                # Word clear break. A floating title has no such break.
+                ids=overlap_next.pop(node.index)
+                clear=any(is_table_clearance(e,e.itersiblings(preceding=True),e.getnext())
+                          for e in parent[count:] if e.tag==q("w:p"))
+                if clear and all(i in overlap_paras for i in ids):
+                    for i in ids:
+                        set_prop(overlap_paras[i][0],"spacing",before=0,after=0,line=1,lineRule="exact")
+            if (parent is self.body and node_index+1<len(nodes)
+                    and nodes[node_index+1].index not in cover_starts
+                    and nodes[node_index+1].index not in duplicate_restarts
+                    and nodes[node_index+1].index not in page_hides
+                    and not (hw.u16(nodes[node_index+1].data,8)<len(self.info.paras) and
+                             self.info.paras[hw.u16(nodes[node_index+1].data,8)]["prop"]&(1<<19))
+                    and title_before_text(node,nodes[node_index+1],self.column_width,self.page_text_height)):
+                emitted=[x for x in parent[count:] if x.tag==q("w:tbl")]
+                if len(emitted)==1 and emitted[0].find(q("w:tblPr")+"/"+q("w:tblpPr")) is None:
+                    row=emitted[0].find(q("w:tr"))
+                    if row is not None:keep_row_with_next(row)
             if protect_table:
                 # HWP sometimes stores a literal space before the table control.
                 # Its Word paragraph must travel with the table too.
@@ -941,7 +1038,7 @@ class Engine:
                     # inline heading) owns both host margins. PARA_SHAPE uses
                     # doubled HWP units, just as in Format.ppr.
                     before=after=0
-                    if margins_pending and (flow or inline and next_table is not None and hw.flow_offset(next_table) is not None):
+                    if margins_pending and (flow or inline):
                         margins_pending=False
                         if first and all(k in ("ctrl","unanchored") and c.id in ("tbl ","secd","cold","head","foot") for k,c,_ in items):
                             before,after=(max(0,round(m/10)) for m in shape_def.get("margins",(0,)*5)[3:])
@@ -1065,7 +1162,16 @@ class Engine:
                         p=link=None
                         emitted_block=True
                     else:dest=current()
-                    shape(self,dest,val,part,width,depth)
+                    overlay=None
+                    if body and token_index==0:
+                        if __package__:
+                            from .hwp5_shapes import table_overlay
+                        else:
+                            from hwp5_shapes import table_overlay
+                        overlay=table_overlay(node,items,self.sec)
+                    if overlay is not None:
+                        set_prop(dest.find(q("w:pPr")),"keepNext",val=1)
+                    shape(self,dest,val,part,width,depth,overlay=overlay)
                     for _,paras in groups:
                         if paras:
                             self.paras(parent,paras,part,width,depth)

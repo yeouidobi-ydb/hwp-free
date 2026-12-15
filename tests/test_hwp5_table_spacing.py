@@ -69,6 +69,11 @@ class TableSpacing(unittest.TestCase):
                 self.assertEqual(body[1].tag, W+'tbl')
                 self.assertEqual(''.join(body[2].itertext()), 'END')
 
+    def test_single_inline_table_keeps_host_margins(self):
+        body = self.convert([table('INLINE', inline=True)])
+        self.assertEqual(self.margin_hosts(body), [body[0]])
+        self.assertEqual(body[1].tag, W+'tbl')
+
     def test_margins_once_for_multiple_tables_and_reordered_title(self):
         for title in (False, True):
             with self.subTest(title=title):

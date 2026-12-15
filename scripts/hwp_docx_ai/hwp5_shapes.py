@@ -110,7 +110,45 @@ def cell_background(engine,p,part,bf,cell,node):
         engine.issue("info","cell_image_placement",node,f"Cell image mode {mode} fitted to cell extent")
 
 
-def shape(engine,p,node,part,width,depth):
+def table_overlay(node, items, section):
+    """Conservatively locate a paper-positioned textbox over its host table."""
+    if len(items)!=2 or any(kind!='ctrl' for kind,_,_ in items):
+        return None
+    drawing,table=(items[0][1],items[1][1])
+    if drawing.id!='gso ' or table.id!='tbl ' or len(drawing.data)<24 or len(table.data)<24:
+        return None
+    flags=u32(drawing.data,4)
+    # Only an unaligned foreground shape with a paper-relative origin.
+    if flags&1 or (flags>>21)&7!=3 or (flags>>3)&3 or (flags>>8)&3 or (flags>>5)&7 or (flags>>10)&7:
+        return None
+    if not u32(table.data,4)&1:
+        return None
+    roots=[c for c in drawing.children if c.tag==0x4c]
+    if (len(roots)!=1 or roots[0].id!='$rec' or not paragraphs(roots[0])
+            or any(c.tag==0x48 for c in drawing.children)
+            or any(c.tag in (0x4c,0x54,0x55) for c in roots[0].children)):
+        return None
+    segs=[c.data for c in node.children if c.tag==0x45]
+    margins=section.find(q('w:pgMar'))
+    if len(segs)!=1 or len(segs[0])!=36 or margins is None:
+        return None
+    top,left=(margins.get(q('w:'+name)) for name in ('top','left'))
+    if top is None or left is None:
+        return None
+    top,left=int(top)*5,int(left)*5
+    line_y=read('i',segs[0],4)[0]
+    y,x=read('2i',drawing.data,8)
+    w,h=read('2I',drawing.data,16)
+    tw,th=read('2I',table.data,16)
+    table_y=top+line_y
+    if not(w and h and tw and th and line_y>=0 and x>=0 and y>=0):
+        return None
+    if not (x<left+tw and x+w>left and y<table_y+th and y+h>table_y):
+        return None
+    return x,y-table_y
+
+
+def shape(engine,p,node,part,width,depth,overlay=None):
     gw,gh=read("2I",node.data,16)
     roots=[n for n in node.children if n.tag==0x4c]
     group=any(n.id=="$con" for n in roots)
@@ -140,6 +178,12 @@ def shape(engine,p,node,part,width,depth):
             w,h=max(1,gw or current[0]),max(1,gh or current[1])
         style=(f"position:absolute;left:{left};top:{top};width:{w};height:{h}" if container is not None else
                f"width:{max(12,w)/100:.3f}pt;height:{max(12,h)/100:.3f}pt")
+        if overlay is not None and container is None:
+            x,y=overlay
+            style+=(f";position:absolute;margin-left:{x/100:.3f}pt;margin-top:{y/100:.3f}pt;"
+                    "z-index:1;mso-wrap-style:none;mso-position-horizontal:absolute;"
+                    "mso-position-horizontal-relative:page;mso-position-vertical:absolute;"
+                    "mso-position-vertical-relative:line")
         if component.id=="$con":
             engine.stats["shapes_or_textboxes"]+=1
             children=[child for child in component.children if child.tag==0x4c]
@@ -263,7 +307,7 @@ def shape(engine,p,node,part,width,depth):
                         # Reserve the known height in the main story as well as
                         # enabling VML overflow. Word can otherwise discover
                         # the extra lines only during fixed-format export.
-                        frame.set("style",f"width:{max(12,w)/100:.3f}pt;height:{required/100:.3f}pt")
+                        frame.set("style",frame.get("style").replace(f"height:{max(12,h)/100:.3f}pt",f"height:{required/100:.3f}pt"))
                     if content.find(".//"+q("w:tbl")) is not None:
                         fit_form_height(content)
                     text.set("style","mso-fit-shape-to-text:t")
