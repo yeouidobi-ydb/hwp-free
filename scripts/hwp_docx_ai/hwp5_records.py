@@ -137,6 +137,17 @@ def form_control_text(node):
     return caption
 
 
+def paragraph_mark_shape(node):
+    """Return the character shape covering the stored paragraph terminator."""
+    raw = next((c.data for c in node.children if c.tag == 0x43), b"")
+    shapes = next((c.data for c in node.children if c.tag == 0x44), b"")
+    if len(raw) < 2 or len(raw) % 2 or raw[-2:] != b"\r\0" or len(shapes) % 8:
+        return None
+    position = len(raw) // 2 - 1
+    applicable = [(pos, cs) for pos, cs in struct.iter_unpack("<II", shapes) if pos <= position]
+    return max(applicable, key=lambda pair: pair[0])[1] if applicable else None
+
+
 def paragraph_tokens(node):
     """Match embedded control markers by FourCC; character offsets count UTF-16 units."""
     raw = b""

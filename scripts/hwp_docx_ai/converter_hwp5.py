@@ -86,8 +86,8 @@ def adjacent_table(items, index):
     return None
 
 
-def title_before_text(node, following, width, page_height):
-    """Only a short one-cell title followed by text on the same source page."""
+def title_following_kind(node, following, width, page_height):
+    """Identify a short title followed by text or a paragraph-relative float."""
     if following.data[11]&12:
         return False
     items=list(hw.paragraph_tokens(node))
@@ -113,11 +113,16 @@ def title_before_text(node, following, width, page_height):
     if not text or len(text)>50 or "\n" in text:
         return False
     next_items=list(hw.paragraph_tokens(following))
-    if not any(k=="text" and v.strip() for k,v,_ in next_items) or any(k in ("ctrl","unanchored","break") for k,_,_ in next_items):
+    if next_items and all(k=="ctrl" and v.id=="tbl " and len(v.data)>=24 and not hw.u32(v.data,4)&1
+                          and (hw.u32(v.data,4)>>3)&3==2 and hw.flow_offset(v) is None for k,v,_ in next_items):
+        kind="float"
+    elif any(k=="text" and v.strip() for k,v,_ in next_items) and not any(k in ("ctrl","unanchored","break") for k,_,_ in next_items):
+        kind="text"
+    else:
         return False
     a=next((n.data for n in node.children if n.tag==0x45 and len(n.data)>=36),None)
     b=next((n.data for n in following.children if n.tag==0x45 and len(n.data)>=36),None)
-    return bool(a and b and hw.read("i",b,4)[0]>hw.read("i",a,4)[0])
+    return kind if a and b and hw.read("i",b,4)[0]>hw.read("i",a,4)[0] else None
 
 
 def side_by_side(a,b):
@@ -194,6 +199,8 @@ class Engine:
         self.flow_frames=[]
         self.padded_tables=[]
         self.form_candidates=[]
+        self.compact_floating_pair=False
+        self.unsafe_floating_table=False
         self.form_line_fit=False
         self.hf_cache={}
         self.hf_new_hides=False
@@ -647,6 +654,7 @@ class Engine:
         overlap_blanks=set()
         overlap_paras={}
         overlap_next={}
+        title_float_next=set()
         pending_caption=None
         candidates=len(self.form_candidates)
         for node_index,node in enumerate(nodes):
@@ -667,6 +675,11 @@ class Engine:
             count=len(parent)
             self.paragraph(parent,node,part,width,depth,page_start_override=duplicate_restarts.get(node.index),
                            page_hide_override=page_hides.get(node.index))
+            if node.index in title_float_next:
+                emitted=list(parent[count:])
+                if len(emitted)>=2 and emitted[0].tag==q("w:p") and emitted[1].tag==q("w:tbl"):
+                    props=emitted[0].find(q("w:pPr"))
+                    if props is not None:set_prop(props,"keepNext",val=1)
             if parent is self.body:
                 # Check both source peers became floating Word tables.
                 floated=[e for e in parent[count:] if e.tag==q("w:tbl") and
@@ -694,12 +707,15 @@ class Engine:
                     and nodes[node_index+1].index not in duplicate_restarts
                     and nodes[node_index+1].index not in page_hides
                     and not (hw.u16(nodes[node_index+1].data,8)<len(self.info.paras) and
-                             self.info.paras[hw.u16(nodes[node_index+1].data,8)]["prop"]&(1<<19))
-                    and title_before_text(node,nodes[node_index+1],self.column_width,self.page_text_height)):
+                             self.info.paras[hw.u16(nodes[node_index+1].data,8)]["prop"]&(1<<19))):
                 emitted=[x for x in parent[count:] if x.tag==q("w:tbl")]
                 if len(emitted)==1 and emitted[0].find(q("w:tblPr")+"/"+q("w:tblpPr")) is None:
-                    row=emitted[0].find(q("w:tr"))
-                    if row is not None:keep_row_with_next(row)
+                    kind=title_following_kind(node,nodes[node_index+1],self.column_width,self.page_text_height)
+                    if kind:
+                        row=emitted[0].find(q("w:tr"))
+                        if row is not None:keep_row_with_next(row)
+                        if kind=="float":
+                            title_float_next.add(nodes[node_index+1].index)
             if protect_table:
                 # HWP sometimes stores a literal space before the table control.
                 # Its Word paragraph must travel with the table too.
@@ -795,6 +811,7 @@ class Engine:
         style=node.data[10]
         divide=node.data[11]
         cs0=next((hw.u32(c.data,4) for c in node.children if c.tag==0x44 and len(c.data)>=8),0)
+        mark_cs=hw.paragraph_mark_shape(node)
         items=list(hw.layout_tokens(node,idx<len(self.info.paras) and self.info.paras[idx]["heading"],body=parent is self.body))
         if __package__:
             from .source_fonts import weight
@@ -840,6 +857,11 @@ class Engine:
             if p is None:
                 p=add(parent,"w:p")
                 pp=self.fmt.ppr(idx,cs0,width,inside_cell=parent.tag==q("w:tc"))
+                if (first and mark_cs is not None and mark_cs!=cs0 and mark_cs<len(self.info.chars)
+                        and not any(k=="text" and v.strip() for k,v,_ in items)):
+                    mark=pp.find(q("w:rPr"))
+                    if mark is not None:pp.remove(mark)
+                    pp.append(self.fmt.rpr(mark_cs,0))
                 if first and leading_credit and parent.tag==q("w:tc") and shape_def.get("line_type")==0:
                     seg = next((c.data for c in node.children if c.tag==0x45),b"")
                     if len(seg)==36:
@@ -1071,6 +1093,19 @@ class Engine:
                             inline_indent+=len(spaces)*self.info.chars[ci]["size"]/2
                     table(self,parent,val,part,width,depth,shape_def.get("align",0),inline_indent,
                           paired=paired,title_bottom=title_bottom,keep_title=keep_title)
+                    if body and len(parent) and parent[-1].tag==q("w:tbl"):
+                        position=parent[-1].find(q("w:tblPr")+"/"+q("w:tblpPr"))
+                        if position is not None:
+                            flags=hw.u32(val.data,4)
+                            if ((flags>>3)&3!=2 or (flags>>5)&7 or height>=self.page_text_height*.5):
+                                self.unsafe_floating_table=True
+                            source=next((c for c in val.children if c.tag==0x4d and len(c.data)>=8),None)
+                            if (title_bottom and source is not None and hw.u16(source.data,4)>1 and
+                                    (flags>>21)&7==0 and next_table is not None and len(next_table.data)>=24):
+                                nf=hw.u32(next_table.data,4)
+                                if (not nf&1 and (nf>>21)&7==3 and (nf>>3)&3==2 and not (nf>>5)&7
+                                        and 0<hw.u32(next_table.data,20)<self.page_text_height*.5):
+                                    self.compact_floating_pair=True
                     if flow or inline:
                         block_bottom+=gap+height
                         title_bottom=block_bottom if keep_title else 0
@@ -1343,6 +1378,10 @@ class Engine:
             self.paras(self.body,hw.paragraphs(hw.tree(self.source.stream(name))),self.doc.part,self.width,0)
         self.finish_section()
         self.body.append(self.sec)
+        if self.compact_floating_pair and not self.unsafe_floating_table:
+            compat=self.doc.settings.element.find(q("w:compat"))
+            before=compat.find(q("w:useFELayout"))
+            compat.insert(compat.index(before) if before is not None else len(compat),el("w:doNotBreakWrappedTables"))
         for frame in self.flow_frames:
             # Some floating full-page boxes sit over dozens of otherwise empty
             # positioning lines. Word already consumed their height in its table.
